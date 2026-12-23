@@ -126,3 +126,51 @@ test('API: выплаты партнёров не баллы, доставка �
   assert.equal(it.fees.logistics,20);
   assert.equal(it.comp,40);
 });
+
+test('закрытие месяца: выплаты и прошлые выкупы не увеличивают продажи, брак учитывается один раз', () => {
+  const a=acc([item(1,{soldQty:2,soldAmt:800},{logistics:100})],{income:{compensation:40},unassigned:{other:0},byType:{'Вывоз товара':-35}});
+  const statement=ds('settlement',{lines:[
+    {kind:'opening',amount:100},{kind:'work',amount:-100},{kind:'sales',amount:800},
+    {kind:'comp',amount:40},{kind:'external',amount:-20},{kind:'buyout',documentDate:'2025-12-30',posted:'2026-01-02',credit:50,amount:0},
+    {kind:'payment',amount:-200,posted:'2026-01-10'},{kind:'closing',amount:620}
+  ]});
+  const damage=ds('damageReport',{lines:[{sku:1,qty:1,loss:true,amount:40}]});
+  const buy=ds('buyoutDetail',{lines:[{sku:1,qty:1,amount:200}]});
+  const docs=[a,statement,damage,buy];
+  for(const key of ['all','2026-01']){
+    const {M,F}=model(docs,{1:100},key);
+    assert.equal(M.closing[0].safe,true);
+    assert.equal(M.closing[0].docIncome,1090);
+    assert.equal(M.closing[0].paid,200);
+    assert.equal(M.closing[0].removal,35);
+    assert.equal(F.income,1040);
+    assert.equal(F.cogs,400);
+    assert.equal(F.afterOzon,920);
+    assert.equal(M.totals.netQty,3);
+  }
+  assert.equal(a.data.items[1].sold.soldQty,2);
+  statement.data.lines.at(-1).amount=621;
+  const bad=model(docs);
+  assert.equal(bad.M.closing[0].safe,false);
+  assert.equal(bad.F.afterOzon,940);
+});
+test('сверка с API не дублирует выкуп и отклоняет частичный месяц',()=>{
+  const buy=ds('buyoutDetail',{lines:[{sku:1,qty:1,amount:200}]});
+  const a=accrualsDataset([],period,{},buy.data.lines);
+  assert.equal(model([a,buy]).F.income,200);
+  const b=ds('buyoutDetail',{lines:[{sku:2,qty:1,amount:300}]});
+  const check=model([a,b]);
+  assert.equal(check.F.income,200);
+  assert.match(check.M.closing[0].notes.join(' '),/различаются/);
+  buy.period={from:period.from,to:'2026-01-15'};
+  const partial=model([acc([item(1,{soldQty:1,soldAmt:100})]),buy]);
+  assert.equal(partial.F.income,100);
+  assert.equal(partial.M.closing[0].buyouts,null);
+});
+test('снятый с поставок товар сохраняет историю и исключается из закупок',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  ctx.input=[acc([item(1,{soldQty:5,soldAmt:600})]),{type:'stock',loadedAt:period.to,snapshotDate:period.to,data:{items:{1:{sku:1,available:0,inbound:0,avgDaily:2}}}}];
+  const result=vm.runInContext("S.datasets=input;S.settings.archived=['1'];const m=buildModel('all');[m.totals.net,purchasePlan(m).qty,m.stock[0].stock.status]",ctx);
+  assert.deepEqual(Array.from(result),[600,0,'archived']);
+});

@@ -198,8 +198,8 @@ test('Telegram: ежедневная сводка и недельный отчё
   // Блок «Вчера» — из аналитики по дням (выручка заказов, штуки, показы, выкупы)
   const { yesterdayLines } = await import('../lib/ozonDigest.js');
   const keep = db.raw.ozon.days;
-  db.raw.ozon.days = { '2026-10-10': { revenue: 14292, ordered: 45, views: 13885, delivered: 45 }, '2026-10-09': { revenue: 13483, ordered: 39, views: 17576, delivered: 35 } };
-  const y = yesterdayLines(db, '2026-10-11').join('\n');
+  db.raw.ozon.days = { [D(1)]: { revenue: 14292, ordered: 45, views: 13885, delivered: 45 }, [D(2)]: { revenue: 13483, ordered: 39, views: 17576, delivered: 35 } };
+  const y = yesterdayLines(db, D(0)).join('\n');
   assert.match(y, /Заказано на сумму: 14\s292 ₽ ⬆️ \(\+6%\)/);
   assert.match(y, /Показы: 13\s885 ⬇️ \(−21%\)/);
   assert.match(y, /Конверсия из показа в заказ: 0,32%/);

@@ -451,7 +451,7 @@ function mapColumns(h, spec, ctx) {
       return key && s.re.test(key) && (!s.parent || s.parent.test(c.parent)) && !(s.exclude && s.exclude.test(key));
     });
     idx[k] = c ? c.i : -1;
-    if (!c) (s.required ? missing : warn).push(s.label);
+    if (!c && !s.silent) (s.required ? missing : warn).push(s.label);
   }
   if (missing.length) throw new UserError(
     `«${ctx.fileName}» похож на «${ctx.typeLabel}» (лист «${ctx.sheet}»), но в нём не найдены колонки: ${missing.map(m => '«' + m + '»').join(', ')}. ` +
@@ -466,12 +466,137 @@ const getter = idx => (row, k) => idx[k] >= 0 ? row[idx[k]] : null;
 const isSku = v => { const n = parseNum(v); return n != null && n >= 10000 ? n : null; };
 
 const TYPE_LABEL = {
+  settlement:'Взаиморасчёты', buyoutDetail:'Детализация выкупов', damageReport:'Компенсации',
   realization: 'Отчёт о реализации', ads: 'Аналитика продвижения', stock: 'Управление остатками',
   prices: 'Цены и товары', accruals: 'Отчёт по начислениям', costs: 'Себестоимость'
 };
 const PERIOD_TYPES = ['realization', 'ads', 'accruals'];
 
-const PARSERS = [
+// Документы закрытия. Сохраняем только необходимые поля, без банковских реквизитов.
+const closingTypes = ['buyoutDetail', 'settlement', 'damageReport'];
+function parseClosing(sh, type) {
+  const rows = sh.rows, head = norm(rows.slice(0,5).flat().join(' '));
+  const dates = /период с\s*(\d\d\.\d\d\.\d{4})\s*по\s*(\d\d\.\d\d\.\d{4})/.exec(head);
+  const day = ruToISO(head), k = day?.slice(0,7);
+  const period = dates ? {from:ruToISO(dates[1]),to:ruToISO(dates[2])} : type==='damageReport' && k ? {from:monthStart(k),to:monthEnd(k)} : null;
+  const fail = msg => { throw new UserError('Проверка документа: ' + msg); };
+  if (!period || period.from > period.to || period.from.slice(0,7)!==period.to.slice(0,7)) fail('нужен период в пределах одного месяца');
+  const data = {items:{}, lines:[]}, warnings = [];
+  const money = v => { const n=parseNum(v); if(n==null) fail('нет суммы'); return n; };
+  if (type==='settlement') {
+    const h=rows.findIndex(r=>r.some(x=>norm(x).includes('дебиторской задолженности')));
+    if(h<0) fail('нет колонок задолженности');
+    const col = re => { const i=rows[h].findIndex(x=>re.test(norm(x))); if(i<0) fail('изменены заголовки'); return i; };
+    const name=col(/^наименование/), doc=col(/^документ/), date=col(/^дата/), debit=col(/дебиторской/), credit=col(/кредиторской/);
+    for(const r of rows.slice(h+1)) {
+      const label=norm(r[name]); if(!label) continue;
+      const kind = [['opening',/^начальное сальдо/],['closing',/^конечное сальдо/],['payment',/^платежное поручение/],['buyout',/^выкуп товара/],['work',/^акт выполненных работ/],['services',/^отчет о перевыставлении/],['sales',/^отчет о реализации/],['external',/^отчет об удержани/],['comp',/^товарная компенсация/]].find(x=>x[1].test(label))?.[0] || 'unknown';
+      const posted=parseDateAny(r[date]), documentDate=ruToISO(String(r[doc]||''));
+      if(!posted || posted<period.from || posted>period.to) fail('дата операции вне периода');
+      data.lines.push({kind,posted,documentDate,amount:money(r[credit]??0)-money(r[debit]??0),credit:money(r[credit]??0)});
+      if(kind==='closing') break;
+    }
+    for(const key of ['opening','closing']) if(data.lines.filter(l=>l.kind===key).length!==1) fail('нет контрольного сальдо');
+    if(data.lines.some(l=>l.kind==='unknown')) warnings.push('Есть неизвестные операции. Автоматическая корректировка удержаний отключена.');
+  } else {
+    const bo=type==='buyoutDetail';
+    const h=rows.findIndex(r=>r.some(x=>/^итого к начислению/.test(norm(x))));
+    if(h<0) fail('не найден итог к начислению');
+    const amount=rows[h].findIndex(x=>/^итого к начислению/.test(norm(x)));
+    const col = re => { for (const r of [rows[h],rows[h-1]||[]]) {const i=r.findIndex(x=>re.test(norm(x))); if(i>=0)return i;} fail('изменены колонки детализации'); };
+    const skuCol=col(bo?/^код товара ozon$/:/^sku$/), qtyCol=col(/^кол-во/);
+    const dateCol=bo?col(/^дата$/):null, reason=bo?null:col(/^тип компенсации/);
+    let total=null;
+    for(const r of rows.slice(h+1)){
+      if(r.some(x=>/^(итого с ндс|всего к начислению)/.test(norm(x)))) { total=money(r[amount]);break; }
+      // Сразу под заголовком Ozon помещает строку нумерации колонок.
+      if(r===rows[h+1] && +r[amount]===+r[qtyCol]+1 && +r[skuCol]===+r[amount]-(amount-skuCol) && +r[amount]<=amount+1) continue;
+      const sku=isSku(r[skuCol]);
+      if(!sku){if(parseNum(r[amount])) fail('строка без SKU');continue;}
+      const qty=money(r[qtyCol]), value=money(r[amount]), date=bo?parseDateAny(r[dateCol]):day;
+      if(!Number.isInteger(qty)||qty<=0||!date||date<period.from||date>period.to) fail('проверьте дату и количество');
+      const loss=!bo && /брак по вине ozon|утрата по вине ozon/.test(norm(r[reason]));
+      data.lines.push({sku,qty,amount:value,date,loss});
+      data.items[sku] ||= {sku};
+    }
+    if(total==null || Math.abs(sum(data.lines,l=>l.amount)-total)>.005) fail('сумма строк не совпала с итогом');
+  }
+  return {period,data,warnings};
+}
+const closingParsers = [/детализация по выкупленным товарам/,/отчет о взаиморасчетах/,/отчет о компенсациях №/].map((re,i)=>({
+  type:closingTypes[i],detect:t=>re.test(t),parse(sheets){return parseClosing(sheets.find(s=>this.detect(sheetText(s))),this.type);}
+}));
+function closeMonth(ds, docs) {
+  const a=ds.data, month=ds.period.from.slice(0,7), near=(x,y)=>Math.abs(x-y)<.005;
+  const reports=t=>docs.filter(d=>d.type===t && overlaps(d.period,ds.period));
+  const statement=reports('settlement')[0], buy=reports('buyoutDetail'), damage=reports('damageReport');
+  const panel={month,notes:[],dates:a.datedSales||{},removal:-sum(Object.entries(a.byType||{}),([name,v])=>/вывоз|к вывозу/i.test(name)?v:0)};
+  const notes=panel.notes;
+  if(ds.period.from!==monthStart(month)||ds.period.to!==monthEnd(month)) {
+    notes.push('Для сверки нужны начисления за полный календарный месяц.');return {ds,panel};
+  }
+  const data=JSON.parse(JSON.stringify(a)), items=data.items, values=()=>Object.values(items);
+  if(statement && (statement.period.from!==ds.period.from || statement.period.to!==ds.period.to)) {
+    notes.push('Период взаиморасчётов отличается от месяца начислений.');return {ds,panel};
+  }
+  data.income ||= {compensation:0,buyout:0};
+  const get=sku=>items[sku] ||= newAccItem(sku);
+  const applied=a.buyouts||[], rows=buy.flatMap(d=>d.data.lines);
+  const total=lines=>sum(lines,l=>l.amount);
+  const raw=values().reduce((v,it)=>v+it.sold.soldAmt-it.sold.retAmt+it.sold.soldLoyal-it.sold.retLoyal+(it.comp||0)-sum(Object.values(it.fees)),0)
+    +(a.income?.compensation||0)+(a.income?.buyout||0)-sum(Object.values(a.unassigned||{}))-sum(Object.values(a.adsByCamp||{}))-(a.adsOther||0)-(a.adsSub||0)-total(applied);
+  const complete=buy.length && coverage(buy,month)?.days===daysInMonth(month) && sum(buy,d=>daysIncl(d.period.from,d.period.to))===daysInMonth(month);
+  if(buy.length && !complete) notes.push('Детализация выкупов не покрывает месяц. Частичные файлы не добавлены.');
+  let verified=!!complete;
+  if(complete && applied.length){
+    for(const sku of new Set([...rows,...applied].map(l=>+l.sku))){
+      const bySku=list=>list.filter(l=>+l.sku===sku);
+      if(!near(total(bySku(rows)),total(bySku(applied)))||sum(bySku(rows),l=>l.qty)!==sum(bySku(applied),l=>l.qty)) verified=false;
+    }
+    if(!verified) notes.push('Выкупы API и Excel различаются. Оставлены значения API без добавления Excel.');
+  }
+  if(complete && !applied.length && !values().some(it=>it.buyout) && !a.income?.buyout && ds.source==='api' && !Array.isArray(a.buyouts)){
+    verified=false;notes.push('Неизвестно, включены ли выкупы в данные API. Обновите начисления.');
+  } else if(complete && !applied.length && !values().some(it=>it.buyout) && !a.income?.buyout){
+    for(const l of rows){ const it=get(l.sku); it.sold.soldQty+=l.qty; it.sold.soldAmt+=l.amount; it.buyout=(it.buyout||0)+l.amount; }
+    data.hasSales ||= rows.length>0;
+  } else if(!applied.length && (values().some(it=>it.buyout)||a.income?.buyout)) {
+    verified=false; notes.push('Выкупы уже есть в начислениях без детализации. Требуется проверка.');
+  }
+  panel.buyouts=verified?total(rows):applied.length?total(applied):null;
+  if(!buy.length) notes.push('Нет детализации выкупов за месяц.');
+  const comp=values().reduce((v,it)=>v+(it.comp||0),0)+(data.income.compensation||0);
+  const losses=damage.flatMap(d=>d.data.lines);
+  panel.lossCount=0;
+  if(damage.length && near(total(losses),comp) && losses.every(l=>l.amount>=0) && !values().some(it=>it.lostQty)){
+    for(const it of values()) it.comp=0;
+    data.income.compensation=0;
+    for(const l of losses) {
+      const it=get(l.sku);it.comp+=l.amount;
+      if(l.loss){ it.lostQty=(it.lostQty||0)+l.qty;panel.lossCount+=l.qty; }
+      else notes.push('Проверьте причину компенсации. Себестоимость этой строки не списана.');
+    }
+  } else if(damage.length||comp) notes.push('Нет совпадающего отчёта о компенсациях. Себестоимость потерь не добавлена.');
+  if(statement){
+    const ls=statement.data.lines, by=t=>ls.filter(l=>l.kind===t), v=t=>total(by(t));
+    panel.balanceDiff=total(ls.filter(l=>l.kind!=='closing'))-v('closing');
+    panel.payments=by('payment'); panel.paid=-v('payment');
+    panel.closing=v('closing');panel.opening=v('opening');
+    panel.transfers=by('buyout').filter(l=>l.documentDate && l.documentDate<ds.period.from);
+    panel.carry=sum(panel.transfers,l=>l.credit);
+    panel.fees=-v('work')-v('services');panel.external=-v('external');
+    panel.base=v('sales')+v('comp')-panel.fees;
+    panel.diff=raw-panel.base;
+    panel.safe=near(panel.balanceDiff,0)&&near(panel.diff,0)&&!by('unknown').length&&near(v('comp'),comp)&&near(v('sales'),sum(values(),it=>it.sold.soldAmt-it.sold.retAmt)-(panel.buyouts||0)+(a.income?.buyout||0));
+    if(panel.safe) data.unassigned.other+=panel.external;
+    else notes.push('Проверьте сальдо, реализацию, компенсации и начисления. Дополнительные удержания автоматически не добавлены.');
+    if(by('buyout').length!==panel.transfers.length) notes.push('Выкупы с неясным периодом или за текущий месяц не прибавлены повторно.');
+    if(verified) panel.docIncome=v('sales')+v('comp')+total(rows)+panel.carry;
+  } else notes.push('Для контроля начислений и выплат добавьте отчёт о взаиморасчётах.');
+  return {ds:{...ds,data},panel};
+}
+
+const PARSERS = [ ...closingParsers,
   /* ---------- Отчёт о реализации: продажи и возвраты по SKU за период ---------- */
   {
     type: 'realization',
@@ -660,6 +785,7 @@ const PARSERS = [
       const h = headerInfo(sh, hRow);
       const { idx, warn } = mapColumns(h, {
         id: { label: 'ID начисления', re: /^id начисления/ },
+        realDate: { label: 'Дата реализации', silent:true, re: /^дата реализации/ },
         date: { label: 'Дата начисления', re: /^дата начисления/, required: true },
         group: { label: 'Группа услуг', re: /^группа услуг/, required: true },
         type: { label: 'Тип начисления', re: /^тип начисления/, required: true },
@@ -671,7 +797,7 @@ const PARSERS = [
       }, ctx);
       const g = getter(idx), items = {}, unassigned = blankFees();
       const adsByCamp = {}, income = { compensation: 0, buyout: 0 }; let adsSub = 0, adsOther = 0;
-      const byType = {};   // сводка «группа → тип → сумма» для сверки с кабинетом
+      const datedSales = {}, byType = {};   // сводка «группа → тип → сумма» для сверки с кабинетом
       let dmin = null, dmax = null;
       for (let i = h.dataStart; i < sh.rows.length; i++) {
         const r = sh.rows[i]; if (!r) continue;
@@ -681,6 +807,11 @@ const PARSERS = [
         const d = parseDateAny(g(r, 'date')); if (d) { if (!dmin || d < dmin) dmin = d; if (!dmax || d > dmax) dmax = d; }
         const key = `${g(r, 'group') ?? ''} → ${g(r, 'type') ?? ''}`; byType[key] = (byType[key] || 0) + total;
         const cls = classifyAccrual(group, type);
+        if (d && /^(выручка|сумма реализации|возврат выручки|возврат суммы реализации)$/.test(type)) {
+          const realized=parseDateAny(g(r,'realDate'));
+          const k=(realized||'')+'|'+d;
+          (datedSales[k] ||= {realized,posted:d,amount:0}).amount+=total;
+        }
         const sku = isSku(g(r, 'sku'));
         if (cls === 'ads') {   // расходы на продвижение идут без SKU, с ID кампании в колонке «ID начисления»
           if (/подписк/.test(type)) adsSub += -total;
@@ -712,7 +843,7 @@ const PARSERS = [
       if (!period) throw new UserError(`«${ctx.fileName}»: не найден период отчёта — нет ни строки «Период: …», ни дат начислений.`);
       const hasSales = Object.values(items).some(it => it.sold.soldQty > 0);
       if (!hasSales) warn.push('в отчёте нет строк «Продажи → Сумма реализации / Выручка» — выручка будет взята из отчёта о реализации, если он загружен');
-      return { period, data: { items, unassigned, income, adsByCamp, adsSub, adsOther, hasSales, byType }, warnings: warn };
+      return { period, data: { items, unassigned, income, adsByCamp, adsSub, adsOther, hasSales, byType, datedSales }, warnings: warn };
     }
   },
   /* ---------- Любая таблица с себестоимостью по SKU/артикулу (управленческий учёт) ---------- */
@@ -809,6 +940,13 @@ async function resolveConflict(ds) {
   const clash = ds.period ? same.filter(d => overlaps(d.period, ds.period))
     : same.filter(d => d.snapshotDate === ds.snapshotDate || ds.type === 'costs');
   if (!clash.length) { S.datasets.push(ds); return 'add'; }
+  if (closingTypes.includes(ds.type)) {
+    if(clash.some(d=>d.period.from===ds.period.from && d.period.to===ds.period.to && JSON.stringify(d.data)===JSON.stringify(ds.data))) return 'cancel';
+    if(clash.some(d=>d.period.from<ds.period.from||d.period.to>ds.period.to)) throw new UserError('Пересечение документов. Сохранён прежний отчёт. Проверьте периоды в разделе данных.');
+    const answer=await askModal('Документ за этот период уже есть','Заменить его новым без повторного начисления?', [['replace','Заменить','primary'],['cancel','Отмена','']]);
+    if(answer==='replace') S.datasets=[...S.datasets.filter(d=>!clash.includes(d)),ds];
+    return answer;
+  }
   const what = ds.period ? `за ${isoToRu(ds.period.from)}–${isoToRu(ds.period.to)}` : `на ${isoToRu(ds.snapshotDate)}`;
   const old = clash.map(d => `«${d.fileName}»${d.period ? ' (' + isoToRu(d.period.from) + '–' + isoToRu(d.period.to) + ')' : ''}`).join(', ');
   const choice = await askModal(
@@ -835,7 +973,7 @@ function mergeInto(base, ds) {
   } else {
     base.data.items = { ...(base.data.items || {}), ...(ds.data.items || {}) };
     if (ds.data.unassigned) base.data.unassigned = ds.data.unassigned;
-    if (ds.type === 'accruals') for (const k of ['adsOther', 'adsSub', 'adsByCamp', 'income', 'hasSales', 'byType']) if (k in ds.data) base.data[k] = ds.data[k];
+    if (ds.type === 'accruals') for (const k of ['adsOther', 'adsSub', 'adsByCamp', 'income', 'hasSales', 'byType', 'datedSales']) if (k in ds.data) base.data[k] = ds.data[k];
   }
   base.data.cost = { ...(base.data.cost || {}), ...(ds.data.cost || {}) };
   if (ds.data.byArticle) base.data.byArticle = { ...(base.data.byArticle || {}), ...ds.data.byArticle };
@@ -921,7 +1059,17 @@ function newSku(sku) {
 
 function buildModel(pk) {
   const M = { pk, skus: [], byId: {}, notes: [] };
-  const real = datasetsFor('realization', pk), ads = datasetsFor('ads', pk), acc = datasetsFor('accruals', pk);
+  const real = datasetsFor('realization', pk), ads = datasetsFor('ads', pk), sources = datasetsFor('accruals', pk);
+  const docs=S.datasets.filter(d=>closingTypes.includes(d.type));
+  M.closing=[];
+  const acc=sources.map(d=>{
+    if(!docs.some(doc=>overlaps(doc.period,d.period)) && !d.data.datedSales && !Object.keys(d.data.byType||{}).some(n=>/вывоз/i.test(n))) return d;
+    if(sources.some(other=>other!==d && overlaps(other.period,d.period))) {
+      M.notes.push('Периоды начислений пересекаются. Сверка документов отключена.');return d;
+    }
+    const result=closeMonth(d,docs);M.closing.push(result.panel);
+    M.notes.push(...result.panel.notes);return result.ds;
+  });
   const stockDs = latestOf('stock'), pricesDs = latestOf('prices');
   M.have = { real: real.length > 0, ads: ads.length > 0, acc: acc.length > 0, stock: !!stockDs, prices: !!pricesDs, any: S.datasets.length > 0 };
   M.range = coverage(acc.some(d => d.data.hasSales) ? acc.filter(d => d.data.hasSales) : real.length ? real : ads.length ? ads : acc, pk);
@@ -976,6 +1124,7 @@ function buildModel(pk) {
   for (const d of acc) {
     for (const it of Object.values(d.data.items)) {
       const s = get(it.sku); s.name ||= it.name; s.article ||= it.article;
+      s.lostQty=(s.lostQty||0)+(it.lostQty||0);
       s.accr ||= blankFees(); for (const k in it.fees) s.accr[k] += it.fees[k] || 0;
     }
     for (const k in d.data.unassigned) accUnassigned[k] += d.data.unassigned[k];
@@ -1022,7 +1171,8 @@ function buildModel(pk) {
     s.avgPrice = s.soldQty ? s.gross / s.soldQty : (priceItems[s.sku]?.buyerPrice ?? null);
     // Себестоимость
     s.cost = resolveCost(s.sku, rc);
-    s.cogs = s.netQty === 0 ? 0 : s.cost.v != null ? s.cost.v * s.netQty : null;
+    const costQty=s.netQty+(s.lostQty||0);
+    s.cogs = costQty === 0 ? 0 : s.cost.v != null ? s.cost.v * costQty : null;
     // Реклама: прямая + доля общих кампаний пропорционально выручке
     s.ads.shared = totalNet > 0 ? M.sharedAds * Math.max(0, s.soldAmt - s.retAmt) / totalNet : 0;   // та же база, что и totalNet
     s.subscription = totalNet > 0 ? M.adsSubscription * Math.max(0, s.soldAmt - s.retAmt) / totalNet : 0;
@@ -1051,7 +1201,7 @@ function buildModel(pk) {
     s.feesTotal = f.commission + f.acquiring + f.logistics + f.storage + f.penalties + f.other + s.subscription;
     // Нулевые продажи не исключают расходы из прибыли.
     s.hasSales = s.soldQty > 0;
-    s.financialActivity = !!(s.inReal || s.soldQty || s.retQty || s.net || s.feesTotal || s.ads.total);
+    s.financialActivity = !!(s.lostQty || s.inReal || s.soldQty || s.retQty || s.net || s.feesTotal || s.ads.total);
     s.profitKnown = s.financialActivity && s.cogs != null && (s.feeSrc !== 'none' || (!s.soldQty && !s.retQty && !s.net && M.have.adExpenses));
     s.reason = !s.financialActivity ? 'нет финансовых операций' : s.cogs == null ? 'нет данных о себестоимости' : !s.profitKnown ? 'нет данных об удержаниях Ozon' : '';
     if (s.profitKnown) {
@@ -1147,7 +1297,7 @@ function computeStock(M, items) {
     else if (days && s.netQty > 0) { vel = s.netQty / days; velSrc = 'по продажам за период'; }
     let d = null;
     if (vel > 0) d = ok(it.daysLeft) && velSrc.startsWith('Ozon') ? it.daysLeft : Math.floor(it.available / vel);
-    const status = vel == null ? 'unknown' : vel <= 0 ? 'nosales' : d < crit ? 'crit' : d < warn ? 'warn' : 'ok';
+    const status = S.settings.archived?.includes(String(s.sku)) ? 'archived' : vel == null ? 'unknown' : vel <= 0 ? 'nosales' : d < crit ? 'crit' : d < warn ? 'warn' : 'ok';
     s.stock = { ...it, vel, velSrc, days: d, status, runOut: d != null && M.stockDate ? addDays(M.stockDate, d) : null };
     s.stock.advice = supplyAdvice(s);
     res.push(s);
@@ -1157,6 +1307,7 @@ function computeStock(M, items) {
 /** Сколько заказать: потребность, округлённая вверх до кратного партии (не меньше одной партии). */
 function lotQty(need) { const lot = Math.ceil(+S.settings.minLot || 0); return need <= 0 ? 0 : lot > 0 ? Math.ceil(need / lot) * lot : need; }
 function supplyAdvice(s) {
+  if(s.stock.status==='archived') return {text:'Снят с поставок', level:'gray', lot:0,need:0};
   const st = s.stock, T = S.settings.supplyDays;
   if (st.vel == null) return { text: 'Нет данных о скорости продаж', level: 'gray' };
   if (st.vel <= 0) return st.available > 0 ? { text: 'Продаж нет — поставка не нужна', level: 'gray' } : { text: 'Нет ни остатка, ни продаж', level: 'gray' };
@@ -1328,8 +1479,8 @@ function renderKPI() {
       <div class="note">${T.cogsKnown ? rub(T.cogsKnown) + ' от выручки товаров, где она известна' : 'от выручки'}</div>
       <div class="cover" title="Доля выручки по источнику себестоимости"><span style="width:${cs.report * 100}%;background:var(--accent)"></span><span style="width:${cs.manual * 100}%;background:var(--warn)"></span><span style="width:${cs.none * 100}%;background:var(--neg)"></span></div>
       <div class="legend"><span><i style="background:var(--accent)"></i>из отчёта ${pct(cs.report, 0)}</span><span><i style="background:var(--warn)"></i>вручную ${pct(cs.manual, 0)}</span><span><i style="background:var(--neg)"></i>нет ${pct(cs.none, 0)}</span></div></div>
-    <div class="k"><div class="lbl">Чистая прибыль</div><div class="val ${T.profit < 0 ? 'neg' : ''}">${rub(T.profit)}</div><div class="note">${profitNote}</div></div>
-    <div class="k"><div class="lbl">Налог к уплате</div><div class="val">${noReal || !M.taxSet ? '—' : rub(taxSum)}</div>
+    <div class="k"><div class="lbl">Расчётная прибыль</div><div class="val ${T.profit < 0 ? 'neg' : ''}">${rub(T.profit)}</div><div class="note">${profitNote}</div></div>
+    <div class="k"><div class="lbl">Резерв на налог</div><div class="val">${noReal || !M.taxSet ? '—' : rub(taxSum)}</div>
       <div class="note">${noReal ? 'нет отчёта о продажах' : !M.taxSet ? '<button class="linkbtn" data-goto-tab="data">задайте ставку налога</button>' : `${num(S.settings.rates.tax, S.settings.rates.tax % 1 ? 1 : 0)}% от доходов ${rub(taxBase)}; Ozon его не удерживает`}</div></div>
     <div class="k"><div class="lbl">Маржа и ROI</div><div class="val">${pct(T.margin)}</div><div class="note">ROI ${pct(T.roi, 0)}${T.profit != null ? ' на вложенную себестоимость' : ''}</div></div>
     <div class="k"><div class="lbl">Реклама</div><div class="val">${M.have.adExpenses ? rub(T.ads) : '—'}</div>
@@ -1506,7 +1657,7 @@ function renderPlan() {
 
 /* =====================================================================
    8а. ВКЛАДКА «ФИНАНСЫ И ЗАКУПКИ»
-   Деньги за период (доходы → Ozon → реклама → налог → себестоимость),
+   Управленческий результат (доходы → Ozon → реклама → налог → себестоимость),
    налоги по кварталам, бюджет на закупку рекомендованных к поставке товаров
    (не меньше минимальной партии) и остаток на другие расходы.
    ===================================================================== */
@@ -1534,6 +1685,30 @@ function purchasePlan(M) {
   const covered = (M.stock || []).filter(s => s.stock.advice.level === 'acc');
   return { must: rows, covered, total: sum(rows, r => r.total || 0), qty: sum(rows, r => r.lot), noCost: rows.filter(r => r.cost == null) };
 }
+function closingPanel(M) {
+  const fmt=v=>ok(v)?(Math.abs(v)<.005?0:v).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽':'—';
+  const row=(label,v)=>`<tr><td>${esc(label)}</td><td class="num">${fmt(v)}</td></tr>`;
+  const missing=S.datasets.some(d=>closingTypes.includes(d.type) && (M.pk==='all'||d.period.from.slice(0,7)===M.pk) && !M.closing.some(p=>p.month===d.period.from.slice(0,7)));
+  const cards=M.closing.map(p=>`<div class="panel"><div class="panel-head"><h2>Сверка · ${monthLabel(p.month)}</h2>
+    <p>${p.safe?'Начисления и сальдо совпали с отчётом о взаиморасчётах.':'Сверка не завершена'}</p></div>
+    <div class="grid2"><div class="tbl"><table><tbody>
+    ${row('Выкупы за месяц',p.buyouts)}${row('Выкупы предыдущих периодов',p.carry)}
+    ${row('Доход по документам с переходящими выкупами',p.docIncome)}
+    ${row('Акт и перевыставленные услуги',p.fees)}
+    ${row('Разница между начислениями и документами без выкупов',p.diff)}
+    ${row(p.safe?'Дополнительные удержания учтены':'Удержания по документу',p.external)}
+    ${row('Разовые расходы на подготовку и вывоз · уже учтены',p.removal)}
+    </tbody></table></div><div class="tbl"><table><tbody>
+    ${row('Начальное сальдо',p.opening)}${row('Платёжные поручения',p.paid)}
+    ${row('Конечное сальдо',p.closing)}${row('Расхождение сальдо',p.balanceDiff)}
+    </tbody></table>
+    ${p.payments?.length?`<details><summary>Платежи и переходящие выкупы</summary><table><tbody>${p.payments.map(l=>row('Поручение от '+isoToRu(l.posted),-l.amount)).join('')}${p.transfers.map(l=>row('Документ от '+isoToRu(l.documentDate)+' · отражён '+isoToRu(l.posted),l.credit)).join('')}</tbody></table></details>`:''}
+    ${Object.keys(p.dates).length?`<details><summary>Реализация и возвраты по датам</summary><table><thead><tr><th>Реализация</th><th>Начисление</th><th>Сумма</th></tr></thead><tbody>${Object.values(p.dates).sort((x,y)=>x.posted.localeCompare(y.posted)).map(l=>`<tr><td>${isoToRu(l.realized)}</td><td>${isoToRu(l.posted)}</td><td class="num">${fmt(l.amount)}</td></tr>`).join('')}</tbody></table><p class="small muted">Прочерк означает, что в отчёте нет даты реализации.</p></details>`:''}
+    <p class="small muted">Списано по браку и утрате, шт. — ${p.lossCount||0}. Даты платежей взяты из отчёта Ozon.</p></div></div>
+    ${p.notes.map(n=>`<p class="small warn">${esc(n)}</p>`).join('')}</div>`).join('');
+  return cards+`<div class="panel"><h2>Документы для сверки</h2>${missing?'<p class="warn">Есть документы без соответствующего месячного отчёта по начислениям.</p>':''}<p class="small muted">Загрузите XLSX за один месяц — начисления, взаиморасчёты, обе половины детализации выкупов и отчёт о компенсациях. УПД в PDF служат для ручной проверки. Выкупы по ним повторно не начисляются.</p><button class="btn" id="closingUpload">Загрузить отчёты</button></div>`;
+}
+
 function renderFinance() {
   const M = S.model, el = $('#tab-finance'), set = S.settings;
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
@@ -1557,16 +1732,16 @@ function renderFinance() {
   if (F.noCost.length) warn.push(`Без себестоимости: ${nTov(F.noCost.length)} с выручкой ${rub(F.noCostNet)} — по ним прибыль по ним не рассчитана; итог частичный. <button class="linkbtn" data-goto-tab="units">Заполнить</button>`);
   if (F.noFees.length) warn.push(`Без удержаний Ozon: ${nTov(F.noFees.length)} — <button class="linkbtn" data-goto-tab="data">задайте ставки</button>.`);
   if (!M.taxSet) warn.push('Ставка налога не задана — налог не вычтен. <button class="linkbtn" data-goto-tab="data">Задать ставку</button>');
-  const moneyPanel = `<div class="panel"><div class="panel-head"><h2>Деньги за период</h2><p>${esc(periodName[0].toUpperCase() + periodName.slice(1))}. Доходы — как в «Финансы → Документы» Ozon.</p></div>
+  const moneyPanel = `<div class="panel"><div class="panel-head"><h2>Управленческий результат</h2><p>${esc(periodName[0].toUpperCase() + periodName.slice(1))}. Переходящие выкупы прошлых месяцев показаны отдельно в сверке.</p></div>
     <div class="grid2"><div class="tbl"><table><tbody>
       ${line('Доходы', rub(F.income), '', 'реализация минус возвраты, выкупы и компенсации')}
       ${line('− Удержания Ozon', rub(-F.fees), 'neg', 'комиссия за вычетом баллов, логистика, эквайринг, хранение, прочее')}
       ${line('− Подписки Ozon', rub(-F.subscription), 'neg', 'отдельно от рекламы')}
       ${line('− Реклама', rub(-F.ads), 'neg', M.adSource)}
-      ${line('= Перечисляет Ozon', rub(F.afterOzon), '', 'примерно, за вычетом рекламы')}
-      ${line('− Налог', M.taxSet ? rub(-F.tax) : '—', 'neg', M.taxSet ? `${num(taxRate, taxRate % 1 ? 1 : 0)}% от доходов` : '')}
+      ${line('= После расходов Ozon', rub(F.afterOzon), '', 'до налога и себестоимости')}
+      ${line('− Резерв на налог', M.taxSet ? rub(-F.tax) : '—', 'neg', M.taxSet ? `${num(taxRate, taxRate % 1 ? 1 : 0)}% от доходов` : '')}
       ${line('= Остаётся после налога', `<b>${rub(F.afterTax)}</b>`)}
-      ${line('− Себестоимость проданного', rub(-F.cogs), 'neg')}
+      ${line('− Себестоимость продаж и списаний', rub(-F.cogs), 'neg')}
       ${line(M.totals.partial ? '<b>Прибыль по известным данным</b>' : '<b>= Расчётная прибыль</b>', `<b class="${F.profit < 0 ? 'neg' : 'pos'}">${rub(F.profit)}</b>`, '', M.totals.partial ? 'Не включает товары с неизвестной прибылью; строки доходов и затрат выше относятся ко всему магазину.' : F.income > 0 && F.profit != null ? `рентабельность ${pct(F.profit / F.income)} от доходов` : '')}
     </tbody></table></div>
     <div>${warn.length ? `<ol class="insights">${warn.map(w => `<li class="warn"><span>${w}</span></li>`).join('')}</ol>` : stub('Для товаров с финансовыми операциями известны себестоимость и удержания.')}</div></div></div>`;
@@ -1663,7 +1838,7 @@ function renderFinance() {
       <button class="btn small" id="ocAdd" style="margin-top:10px">Добавить расход</button></div></div>
     <p class="small muted" style="margin-top:12px">Ozon перечисляет деньги с задержкой, а закупка нужна заранее — держите запас. Из-за округления до кратного ${num(set.minLot)} шт товара часто хватает дольше, чем на ${set.supplyDays} дн., поэтому по таким товарам следующая закупка понадобится реже (см. «Запаса хватит, дн.»).</p></div>`;
 
-  el.innerHTML = `<div class="stack">${budget}${buy}${moneyPanel}${byMonth}${taxes}</div>`;
+  el.innerHTML = `<div class="stack">${moneyPanel}${closingPanel(M)}${byMonth}${budget}${buy}${taxes}</div>`;
 }
 
 /* =====================================================================
@@ -1933,7 +2108,7 @@ function unitRow(s) {
     // себестоимость — полная за штуку; себестоимость вернувшихся товаров учтена в строке возвратов
     price: s.gross / q, cost: s.cost.v, acq: s.fees.acquiring / q, log: s.fees.logistics / q, stor: s.fees.storage / q,
     ads: s.ads.total / q, comm: s.fees.commission / q, tax: s.tax / q,
-    retpen: (s.returns - (s.cost.v != null ? s.cost.v * s.retQty : 0) + s.fees.penalties) / q, other: (s.fees.other + s.subscription) / q
+    retpen: (s.returns - (s.cost.v != null ? s.cost.v * s.retQty : 0) + s.fees.penalties) / q, other: (s.fees.other + s.subscription + (s.lostQty||0)*(s.cost.v||0)) / q
   };
 }
 function costInput(s) {
@@ -2151,8 +2326,8 @@ function renderStock() {
   const cnt = st => list.filter(s => s.stock.status === st).length;
   const buckets = [['до 7', 0, 7], ['7–14', 7, 14], ['14–30', 14, 30], ['30–60', 30, 60], ['больше 60', 60, Infinity]];
   const bc = buckets.map(([, a, b]) => list.filter(s => s.stock.days != null && s.stock.days >= a && s.stock.days < b).length);
-  const soon = list.filter(s => s.stock.days != null).sort((a, b) => a.stock.days - b.stock.days).slice(0, 8);
-  const statusPill = st => ({ crit: '<span class="pill neg">критично</span>', warn: '<span class="pill warn">внимание</span>', ok: '<span class="pill pos">в норме</span>', nosales: '<span class="pill gray">нет продаж</span>', unknown: '<span class="pill gray">нет данных</span>' }[st]);
+  const soon = list.filter(s => s.stock.status!=='archived' && s.stock.days != null).sort((a, b) => a.stock.days - b.stock.days).slice(0, 8);
+  const statusPill = st => ({ archived:'<span class="pill gray">снят с поставок</span>', crit: '<span class="pill neg">критично</span>', warn: '<span class="pill warn">внимание</span>', ok: '<span class="pill pos">в норме</span>', nosales: '<span class="pill gray">нет продаж</span>', unknown: '<span class="pill gray">нет данных</span>' }[st]);
   el.innerHTML = `<div class="stack">
     <div class="panel"><div class="panel-head"><h2>Остатки на ${isoToRu(M.stockDate)}</h2><p>Скорость продаж — среднесуточные продажи за 28 дней из отчёта Ozon; если её нет — по продажам за выбранный период.</p></div>
       <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
@@ -2169,12 +2344,13 @@ function renderStock() {
     <div class="panel"><div class="panel-head"><h2>Планирование поставок</h2><p>Правило: если остатка хватит меньше чем на ${set.stockWarn} дн. и товар не в группе C по прибыли (или по выручке, если прибыль не посчитана) — пора поставлять. Объём = скорость × ${set.supplyDays} дн. − остаток − товары в пути, округлённое вверх до кратного ${num(set.minLot)} шт (минимальная партия). Сумма закупки — во вкладке <button class="linkbtn" data-goto-tab="finance">«Финансы и закупки»</button>.</p></div>
       ${table('stock', [
         { key: 'name', label: 'Товар', sticky: 1, val: s => s.name, cell: nameCell },
+        { key:'archive',label:'Без закупки',val:s=>s.stock.status==='archived'?1:0,cell:s=>`<td><input type="checkbox" aria-label="Исключить из закупок ${esc(s.name||s.sku)}" data-archive-sku="${s.sku}" ${s.stock.status==='archived'?'checked':''}></td>` },
         { key: 'avail', label: 'Остаток, шт', num: 1, val: s => s.stock.available, fmt: v => num(v) },
         { key: 'in', label: 'В пути, шт', num: 1, val: s => s.stock.inbound, fmt: v => num(v) },
         { key: 'vel', label: 'Продаж в день', num: 1, val: s => s.stock.vel, fmt: v => num(v, 2) },
         { key: 'days', label: 'Хватит, дн.', num: 1, val: s => s.stock.days, fmt: v => ok(v) ? num(v) : '—' },
         { key: 'date', label: 'Обнулится', num: 1, val: s => s.stock.runOut, fmt: v => v ? isoToRu(v) : '—' },
-        { key: 'status', label: 'Статус', val: s => ({ crit: 0, warn: 1, ok: 2, nosales: 3, unknown: 4 })[s.stock.status], fmt: (v, s) => statusPill(s.stock.status) },
+        { key: 'status', label: 'Статус', val: s => ({ crit: 0, warn: 1, ok: 2, nosales: 3, unknown: 4, archived:5 })[s.stock.status], fmt: (v, s) => statusPill(s.stock.status) },
         { key: 'abc', label: 'ABC', val: s => s.abcProfit || s.abcRevenue || null, fmt: v => v || '—' },
         { key: 'liq', label: 'Статус Ozon', val: s => s.stock.liquidity || null, fmt: v => esc(v || '—') },
         { key: 'fee', label: 'Плата за размещение в день', num: 1, val: s => s.stock.fee, fmt: v => v ? rub(v) : '—' },
@@ -2248,7 +2424,7 @@ function pushConfig() {
     const costs = {};
     for (const s of S.model?.skus || []) if (s.cost?.v != null) costs[s.sku] = s.cost.v;
     const set = S.settings;
-    const body = JSON.stringify({ costs, tax: set.rates.tax ?? null, goals: set.planGoals || {}, minLot: set.minLot, supplyDays: set.supplyDays, stockWarn: set.stockWarn, stockCrit: set.stockCrit });
+    const body = JSON.stringify({ costs, tax: set.rates.tax ?? null, goals: set.planGoals || {}, minLot: set.minLot, supplyDays: set.supplyDays, stockWarn: set.stockWarn, stockCrit: set.stockCrit, archived:set.archived||[] });
     if (body === cfgSent) return;
     fetch('/api/ozon/config', { method: 'PUT', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body })
       .then(r => { if (r.ok) cfgSent = body; }).catch(() => {});
@@ -2292,6 +2468,7 @@ function setCost(sku, raw) {
   save.costs(); recomputeAll();
 }
 document.addEventListener('click', e => {
+  if(e.target.id==='closingUpload') return document.getElementById('fileInput').click();
   const t = e.target;
   const tab = t.closest('.tabs button'); if (tab) return goTab(tab.dataset.tab);
   const th = t.closest('th[data-sort]');
@@ -2329,6 +2506,11 @@ document.addEventListener('keydown', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if (t.dataset.archiveSku) {
+    const archived = new Set(S.settings.archived || []);
+    if(t.checked) archived.add(t.dataset.archiveSku); else archived.delete(t.dataset.archiveSku);
+    S.settings.archived=[...archived];save.settings();return recomputeAll();
+  }
   if (t.id === 'fileInput') { ingestFiles(t.files).finally(() => t.value = ''); return; }
   if (t.id === 'periodSel') { S.period = t.value; save.period(); S.ui.expanded.clear(); return recomputeAll(); }
   if (t.dataset.cost) return setCost(+t.dataset.cost, t.value.trim());
@@ -2454,6 +2636,7 @@ async function loadFromApi({ quiet = true } = {}) {
   let pulled = false;
   for (const [sku, v] of Object.entries(j.config?.costs || {})) if (!S.costs[sku] && !S.datasets.some(d => d.data?.cost?.[sku] != null)) { S.costs[sku] = { v, ts: j.config.at }; pulled = true; }
   if (pulled) save.costs();
+  if (Array.isArray(j.config?.archived) && !S.settings.archived) {S.settings.archived=j.config.archived;save.settings();}
   if (j.config && !ok(S.settings.rates.tax) && ok(j.config.tax)) { S.settings.rates.tax = j.config.tax; save.settings(); }
   save.datasets();
   const keys = periodKeys();
