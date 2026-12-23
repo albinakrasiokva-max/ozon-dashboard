@@ -670,7 +670,7 @@ const PARSERS = [
         total: { label: 'Сумма итого, руб.', re: /^сумма итого/, required: true }
       }, ctx);
       const g = getter(idx), items = {}, unassigned = blankFees();
-      const adsByCamp = {}; let adsSub = 0, adsOther = 0;
+      const adsByCamp = {}, income = { compensation: 0, buyout: 0 }; let adsSub = 0, adsOther = 0;
       const byType = {};   // сводка «группа → тип → сумма» для сверки с кабинетом
       let dmin = null, dmax = null;
       for (let i = h.dataStart; i < sh.rows.length; i++) {
@@ -688,22 +688,31 @@ const PARSERS = [
           else { const c = String(g(r, 'id') ?? '').trim(); if (c) adsByCamp[c] = (adsByCamp[c] || 0) - total; else adsOther += -total; }
           continue;
         }
-        if (!sku) { if (cls === 'sale' || cls === 'return') continue; unassigned[cls] += -total; continue; }
+        if (cls === 'compensation') {
+          if (sku) (items[sku] ||= newAccItem(sku)).comp += total;
+          else income.compensation += total;
+          continue;
+        }
+        if (!sku) { if (cls === 'sale' || cls === 'return') { warn.push('Строка продажи или возврата без SKU: проверьте исходный отчёт.'); continue; } unassigned[cls] += -total; continue; }
         const it = items[sku] ||= newAccItem(sku);
         it.name ||= String(g(r, 'name') ?? ''); it.article ||= fixArticle(g(r, 'article'));
         const q = parseNum(g(r, 'qty')) || 0;
         if (cls === 'sale') {
-          if (/^выручка$/.test(type)) { it.sold.soldAmt += total; it.sold.soldQty += q; } else it.sold.soldLoyal += total;
+          if (/^(выручка|сумма реализации)$/.test(type)) { it.sold.soldAmt += total; it.sold.soldQty += q; }
+          else if (/балл.*скидк/.test(type)) it.sold.soldLoyal += total;
+          else it.sold.soldAmt += total;
         } else if (cls === 'return') {
-          if (/возврат выручки/.test(type)) { it.sold.retAmt += -total; it.sold.retQty += q; } else it.sold.retLoyal += -total;
+          if (/возврат (выручки|суммы реализации)/.test(type)) { it.sold.retAmt += -total; it.sold.retQty += q; }
+          else if (/балл.*скидк/.test(type)) it.sold.retLoyal += -total;
+          else it.sold.retAmt += -total;
         } else it.fees[cls] += -total;   // удержания в отчёте отрицательные → храним расходы положительными
       }
       const pm = /(\d{2}\.\d{2}\.\d{4})\s*[-–—]\s*(\d{2}\.\d{2}\.\d{4})/.exec((sh.rows.slice(0, hRow).flat().filter(Boolean).join(' ')));
       const period = pm ? { from: ruToISO(pm[1]), to: ruToISO(pm[2]) } : dmin ? { from: dmin, to: dmax } : null;
       if (!period) throw new UserError(`«${ctx.fileName}»: не найден период отчёта — нет ни строки «Период: …», ни дат начислений.`);
       const hasSales = Object.values(items).some(it => it.sold.soldQty > 0);
-      if (!hasSales) warn.push('в отчёте нет строк «Продажи → Выручка» — выручка будет взята из отчёта о реализации, если он загружен');
-      return { period, data: { items, unassigned, adsByCamp, adsSub, adsOther, hasSales, byType }, warnings: warn };
+      if (!hasSales) warn.push('в отчёте нет строк «Продажи → Сумма реализации / Выручка» — выручка будет взята из отчёта о реализации, если он загружен');
+      return { period, data: { items, unassigned, income, adsByCamp, adsSub, adsOther, hasSales, byType }, warnings: warn };
     }
   },
   /* ---------- Любая таблица с себестоимостью по SKU/артикулу (управленческий учёт) ---------- */
@@ -733,19 +742,20 @@ const PARSERS = [
   }
 ];
 function blankFees() { return { commission: 0, acquiring: 0, logistics: 0, storage: 0, penalties: 0, other: 0, ads: 0 }; }
-function newAccItem(sku) { return { sku, name: '', article: '', fees: blankFees(), sold: { soldQty: 0, retQty: 0, soldAmt: 0, soldLoyal: 0, retAmt: 0, retLoyal: 0 } }; }
+function newAccItem(sku) { return { sku, name: '', article: '', comp: 0, fees: blankFees(), sold: { soldQty: 0, retQty: 0, soldAmt: 0, soldLoyal: 0, retAmt: 0, retLoyal: 0 } }; }
 /** Раскладка строки начислений по статьям: сначала по «Группе услуг», затем по ключевым словам «Типа начисления». */
 function classifyAccrual(group, type) {
   const t = group + ' ' + type;
   if (/^продажи/.test(group)) return 'sale';
   if (/^возвраты/.test(group)) return 'return';
+  if (/^компенсации/.test(group)) return 'compensation';
   if (/^вознаграждение ozon/.test(group) || /(вознагражд|комисс)/.test(type)) return 'commission';
   if (/эквайр/.test(t)) return 'acquiring';
   if (/(продвиж|реклам|трафарет|оплата за клик|оплата за заказ|подписка premium)/.test(t)) return 'ads';
-  if (/(штраф|неустой|нарушен)/.test(t)) return 'penalties';
+  if (/(штраф|неустой|нарушен)/.test(type)) return 'penalties';
   if (/(хранен|размещен)/.test(type)) return 'storage';
-  if (/(логист|доставк|магистрал|последн.*мил|обработк.*возврат|кросс-?док|перемещ)/.test(type)) return 'logistics';
-  return 'other';   // упаковка, страхование, компенсации (плюсом) и всё новое
+  if (/(логист|доставк|магистрал|последн.*мил|обработк.*возврат|кросс-?док|перемещ|вывоз|упаков|сборк)/.test(type)) return 'logistics';
+  return 'other';   // прочие услуги и всё новое
 }
 
 /** Разбор одного файла: определяет тип по содержимому и вызывает нужный парсер. */
@@ -972,7 +982,15 @@ function buildModel(pk) {
     // Подписки без SKU учитываются отдельно от продвижения.
     M.adsSubscription += d.data.adsSub || 0;
     // Финансовые списания без SKU распределяем отдельно от статистики продвижения.
-    M.adsFromAcc += sum(Object.values(d.data.adsByCamp || {}), v => v) + (d.data.adsOther || 0);
+    for (const [camp, spend] of Object.entries(d.data.adsByCamp || {})) {
+      // Только однозначное совпадение кампании с SKU; расход всегда из начислений.
+      const matches = ads.filter(a => overlaps(a.period, d.period)).flatMap(a => a.data.campaigns).filter(c => String(c.camp) === camp);
+      const candidates = new Set(matches.map(c => +c.sku || 0));
+      if (candidates.size === 1 && !candidates.has(0)) {
+        const s = get([...candidates][0]); s.ads.direct += spend || 0;
+      } else M.adsFromAcc += spend || 0;
+    }
+    M.adsFromAcc += d.data.adsOther || 0;
   }
   M.sharedAds += M.adsFromAcc + accUnassigned.ads;
   // --- остатки и карточки: добавляем товары, которых не было в продажах ---
@@ -1027,7 +1045,7 @@ function buildModel(pk) {
     s.fees = f;
     s.ads.total = s.ads.direct + s.ads.shared + (f.ads || 0);
     // Налог — от доходов, как в «Финансы → Документы»: реализация минус возвраты, выкупы маркетплейсом
-    // и компенсации. Баллы за скидки и программы партнёров в налоговую базу не входят.
+    // и компенсации. Баллы уменьшают комиссию; выплаты по программам партнёров включены в доход. Налог — оценочный.
     s.taxBase = Math.max(0, s.soldAmt - s.retAmt + s.comp);
     s.tax = taxRate != null ? s.taxBase * taxRate : 0;
     s.feesTotal = f.commission + f.acquiring + f.logistics + f.storage + f.penalties + f.other + s.subscription;

@@ -62,3 +62,67 @@ test('подписка с SKU классифицируется отдельно 
   const a = accrualsDataset([{ operation_type_name: 'Подписка Premium', amount: -50, items: [{ sku: 1 }] }], period);
   assert.equal(a.data.adsSub, 50); assert.equal(a.data.items[1].fees.ads, 0);
 });
+
+test('импорт начислений: сумма реализации, возврат, лояльность, компенсация и услуги', () => {
+  const ctx = vm.createContext({ localStorage: { getItem: () => null }, console });
+  scripts.slice(0, 3).forEach(src => vm.runInContext(src, ctx));
+  const h = ['ID начисления','Дата начисления','Группа услуг','Тип начисления','Артикул','SKU','Название товара','Количество','Сумма итого, руб.'];
+  const row = (group, type, amount, qty = 0, sku = 1234567890, id = 42) => [id, '15.01.2026', group, type, '10', sku, 'Тест', qty, amount];
+  ctx.input = [{ name: 'Тест', merges: [], rows: [
+    ['Период: 01.01.2026-31.01.2026'], h,
+    row('Продажи','Сумма реализации', 1000, 2),
+    row('Возвраты','Возврат суммы реализации', -500, 1),
+    row('Продажи','Баллы за скидки', 80),
+    row('Продажи','Программы партнёров', 10),
+    row('Компенсации и декомпенсации','Брак по вине Ozon на складе', 25, 0, null),
+    row('Услуги маркетплейса и штрафы','Вывоз товаров', -35),
+    row('Продвижение и реклама','Оплата за клик', -40, 0, null, 100)
+  ] }];
+  const a = vm.runInContext("PARSERS.find(p=>p.type==='accruals').parse(input,{fileName:'fixture'})", ctx);
+  const it = a.data.items['1234567890'];
+  assert.equal(a.data.hasSales, true);
+  assert.equal(it.sold.soldQty, 2);
+  assert.equal(it.sold.retQty, 1);
+  assert.equal(it.sold.soldAmt, 1010);
+  assert.equal(it.sold.retAmt, 500);
+  assert.equal(it.sold.soldLoyal, 80);
+  assert.equal(it.fees.logistics, 35);
+  assert.equal(it.fees.penalties, 0);
+  assert.equal(a.data.income.compensation, 25);
+  assert.equal(a.data.adsByCamp['100'], 40);
+  const aDs = ds('accruals', a.data);
+  const ad = ds('ads',{ campaigns: [{sku: 1234567890, camp: '100', spend: 80}, {sku: 1234567891, camp: '200', spend: 50}] });
+  const mods = model([aDs, ad], {1234567890: 80});
+  assert.equal(mods.F.afterOzon, 540);
+  assert.equal(mods.M.byId['1234567890'].ads.direct, 40);
+  assert.equal(mods.M.totals.ads, 40);
+});
+test('финансовый расход по ID кампании: одно SKU и неоднозначное соответствие', () => {
+  const a = acc([item(1, { soldQty: 1, soldAmt: 1000 }),item(2, {soldQty: 1, soldAmt: 1000})], {adsByCamp: { 101: 60, 102: 40, 103: 10 }});
+  const ad = ds('ads',{campaigns:[{sku:1,camp:'101',spend:900},{sku:1,camp:'102'},{sku:2,camp:'102'},{sku:3,camp:'103'}]});
+  const {M} = model([a,ad],{1:80,2:80});
+  assert.equal(M.byId[1].ads.direct,60);
+  assert.equal(M.byId[2].ads.direct,0);
+  assert.equal(M.byId[3].ads.direct,10);
+  assert.equal(M.sharedAds,40);
+  assert.equal(M.totals.ads,110);
+  const t = windowCalc({accruals:a}, ad, {costs:{1:80,2:80},tax:6});
+  assert.equal(t.rows.find(x=>x.sku===1).ads,80);
+  assert.equal(t.rows.find(x=>x.sku===2).ads,20);
+  assert.equal(t.rows.find(x=>x.sku===3).ads,10);
+});
+test('API: выплаты партнёров не баллы, доставка партнёрами не доход', () => {
+  const a = accrualsDataset([
+    {operation_type_name:'Продажа', amount:700, accruals_for_sale:1000, sale_commission:-300,items:[{sku:1}]},
+    {operation_type_name:'Баллы за скидки',amount:100,items:[{sku:1}]},
+    {operation_type_name:'Программы партнёров',amount:50,items:[{sku:1}]},
+    {operation_type_name:'Доставка партнёрами',amount:-20,items:[{sku:1}]},
+    {operation_type_name:'Брак по вине Ozon на складе',amount:40,items:[{sku:1}]}
+  ],period);
+  const it = a.data.items[1];
+  assert.equal(it.sold.soldAmt,1050);
+  assert.equal(it.sold.soldQty,1);
+  assert.equal(it.sold.soldLoyal,100);
+  assert.equal(it.fees.logistics,20);
+  assert.equal(it.comp,40);
+});
