@@ -212,8 +212,8 @@ test('Telegram: ежедневная сводка и недельный отчё
   assert.match(w, /итоги недели/); assert.match(w, /☐ Проверить ДРР/);
 
   // Расчёт окна: продажа 1000 ₽, баллы 200 уменьшают комиссию 450 → 250, логистика 100, реклама 70, налог 6%, себестоимость 400
-  const win = { accruals: { data: { items: { 7: { sku: 7, name: 'Бандаж', article: '7', comp: 0, fees: { commission: 450, acquiring: 0, logistics: 100, storage: 0, penalties: 0, other: 0, ads: 0 }, sold: { soldQty: 1, retQty: 0, soldAmt: 1000, soldLoyal: 200, retAmt: 0, retLoyal: 0 } } }, unassigned: {}, income: {}, adsSub: 0 } } };
-  const c = windowCalc(win, { data: { campaigns: [{ sku: 7, spend: 70 }] } }, { costs: { 7: 400 }, tax: 6 });
+  const win = { accruals: { data: { items: { 7: { sku: 7, name: 'Бандаж', article: '7', comp: 0, fees: { commission: 450, acquiring: 0, logistics: 100, storage: 0, penalties: 0, other: 0, ads: 70 }, sold: { soldQty: 1, retQty: 0, soldAmt: 1000, soldLoyal: 200, retAmt: 0, retLoyal: 0 } } }, unassigned: {}, income: {}, adsSub: 0 } } };
+  const c = windowCalc(win, { data: { campaigns: [{ sku: 7, spend: 100 }] } }, { costs: { 7: 400 }, tax: 6 });
   assert.equal(c.rows[0].profit, 1000 - 250 - 100 - 70 - 60 - 400);
 
   const { campVerdict, visibleCamp } = await import('../lib/ozonDigest.js');

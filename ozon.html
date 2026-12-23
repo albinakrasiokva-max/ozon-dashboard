@@ -825,6 +825,7 @@ function mergeInto(base, ds) {
   } else {
     base.data.items = { ...(base.data.items || {}), ...(ds.data.items || {}) };
     if (ds.data.unassigned) base.data.unassigned = ds.data.unassigned;
+    if (ds.type === 'accruals') for (const k of ['adsOther', 'adsSub', 'adsByCamp', 'income', 'hasSales', 'byType']) if (k in ds.data) base.data[k] = ds.data[k];
   }
   base.data.cost = { ...(base.data.cost || {}), ...(ds.data.cost || {}) };
   if (ds.data.byArticle) base.data.byArticle = { ...(base.data.byArticle || {}), ...ds.data.byArticle };
@@ -922,7 +923,7 @@ function buildModel(pk) {
   // Главный источник — отчёт по начислениям (там выручка по цене продавца вместе с баллами за скидки
   // и все удержания Ozon за те же операции). Отчёт о реализации используется, только если начислений
   // с продажами за период нет.
-  const accSales = acc.filter(d => d.data.hasSales);
+  const accSales = acc.filter(d => d.data.hasSales || Object.values(d.data.items || {}).some(it => it.sold?.retQty || it.sold?.retAmt || it.comp));
   M.salesSrc = accSales.length ? 'accruals' : real.length ? 'realization' : null;
   M.have.sales = !!M.salesSrc;
   const SK = ['soldQty', 'retQty', 'soldAmt', 'soldLoyal', 'retAmt', 'retLoyal'];
@@ -930,7 +931,7 @@ function buildModel(pk) {
     for (const d of accSales) for (const it of Object.values(d.data.items)) {
       const s = get(it.sku); s.name ||= it.name; s.article ||= it.article;
       if (it.sold.soldQty || it.sold.retQty || it.sold.soldAmt) s.inReal = true;
-      for (const k of SK) s[k] += it.sold[k];
+      for (const k of SK) s[k] += it.sold[k] || 0;
       s.comp += it.comp || 0;   // компенсации Ozon по товару — доход
     }
     if (real.length) {   // сверка: почему выручка отличается от отчёта о реализации
@@ -947,28 +948,33 @@ function buildModel(pk) {
   // --- реклама: прямые расходы по SKU и общие кампании «на все товары» ---
   M.campaigns = []; M.adsCat = { spend: 0, sales: 0, impr: 0, clicks: 0, carts: 0, orders: 0 }; M.sharedAds = 0;
   M.adsHasCarts = ads.some(d => d.data.hasCarts);
+  // Performance — статистика продвижения, не бухгалтерский источник расходов.
+  const fallbackAds = new Set(ads.filter(d => !acc.some(a => overlaps(a.period, d.period))));
+  M.have.adExpenses = acc.length > 0 || fallbackAds.size > 0;
+  M.adSource = acc.length ? (fallbackAds.size ? 'начисления + оценка за непересекающиеся периоды' : 'финансовые начисления') : fallbackAds.size ? 'оценка по отчёту продвижения' : 'нет данных';
+  if (ads.some(d => acc.some(a => overlaps(a.period, d.period)) && !acc.some(a => a.period.from <= d.period.from && a.period.to >= d.period.to))) M.notes.push('Периоды продвижения и начислений покрываются не полностью: для пересекающихся отчётов не добавляем расход продвижения целиком, чтобы не задвоить начисления. Проверьте одинаковые даты выгрузок.');
+  if (fallbackAds.size) M.notes.push('За периоды без финансовых начислений расход на рекламу оценён по отчёту продвижения.');
   M.adsSpendOnly = ads.length > 0 && ads.every(d => d.data.spendOnly);   // реклама из начислений: только расход
   for (const d of ads) for (const c of d.data.campaigns) {
     M.campaigns.push(c);
     for (const k of Object.keys(M.adsCat)) M.adsCat[k] += c[k] || 0;
-    if (c.sku) { const s = get(c.sku); s.name ||= c.name; const a = s.ads; a.direct += c.spend; a.impr += c.impr; a.clicks += c.clicks; a.carts += c.carts; a.orders += c.orders; a.sales += c.sales; a.campaigns++; }
-    else M.sharedAds += c.spend;
+    if (c.sku) { const s = get(c.sku); s.name ||= c.name; const a = s.ads; if (fallbackAds.has(d)) a.direct += c.spend || 0; a.impr += c.impr || 0; a.clicks += c.clicks || 0; a.carts += c.carts || 0; a.orders += c.orders || 0; a.sales += c.sales || 0; a.campaigns++; }
+    else if (fallbackAds.has(d)) M.sharedAds += c.spend || 0;
   }
   // --- начисления: удержания Ozon по SKU и общие (без SKU) ---
   let accUnassigned = blankFees(); M.adsSubscription = 0; M.adsFromAcc = 0;
   for (const d of acc) {
     for (const it of Object.values(d.data.items)) {
       const s = get(it.sku); s.name ||= it.name; s.article ||= it.article;
-      s.accr ||= blankFees(); for (const k in it.fees) s.accr[k] += it.fees[k];
+      s.accr ||= blankFees(); for (const k in it.fees) s.accr[k] += it.fees[k] || 0;
     }
     for (const k in d.data.unassigned) accUnassigned[k] += d.data.unassigned[k];
-    // Подписка Premium не привязана к товарам и не видна в аналитике продвижения — делим её на все товары
+    // Подписки без SKU учитываются отдельно от продвижения.
     M.adsSubscription += d.data.adsSub || 0;
-    // Оплата за клик/заказ: если загружена аналитика продвижения, берём расходы по SKU оттуда (не задваиваем);
-    // если нет — списания из начислений делим на все товары пропорционально выручке
-    if (!ads.length) M.adsFromAcc += sum(Object.values(d.data.adsByCamp || {}), v => v) + (d.data.adsOther || 0);
+    // Финансовые списания без SKU распределяем отдельно от статистики продвижения.
+    M.adsFromAcc += sum(Object.values(d.data.adsByCamp || {}), v => v) + (d.data.adsOther || 0);
   }
-  M.sharedAds += M.adsSubscription + M.adsFromAcc;
+  M.sharedAds += M.adsFromAcc + accUnassigned.ads;
   // --- остатки и карточки: добавляем товары, которых не было в продажах ---
   const stockItems = stockDs?.data.items || {}, priceItems = pricesDs?.data.items || {};
   for (const it of Object.values(stockItems)) { const s = get(it.sku); s.name ||= it.name; s.article ||= it.article; }
@@ -998,15 +1004,15 @@ function buildModel(pk) {
     s.avgPrice = s.soldQty ? s.gross / s.soldQty : (priceItems[s.sku]?.buyerPrice ?? null);
     // Себестоимость
     s.cost = resolveCost(s.sku, rc);
-    s.cogs = s.cost.v != null ? s.cost.v * s.netQty : null;
+    s.cogs = s.netQty === 0 ? 0 : s.cost.v != null ? s.cost.v * s.netQty : null;
     // Реклама: прямая + доля общих кампаний пропорционально выручке
     s.ads.shared = totalNet > 0 ? M.sharedAds * Math.max(0, s.soldAmt - s.retAmt) / totalNet : 0;   // та же база, что и totalNet
+    s.subscription = totalNet > 0 ? M.adsSubscription * Math.max(0, s.soldAmt - s.retAmt) / totalNet : 0;
     // Удержания площадки: из отчёта по начислениям, иначе по заданным ставкам
     const f = blankFees();
     if (s.accr) {
       Object.assign(f, s.accr);
       if (accNet > 0) { const share = Math.max(0, s.soldAmt - s.retAmt) / accNet; for (const k of ['commission', 'acquiring', 'logistics', 'storage', 'penalties', 'other']) f[k] += accUnassigned[k] * share; }
-      if (M.have.ads) f.ads = 0;   // реклама по SKU берётся из отчёта по продвижению — не задваиваем
       s.feeSrc = 'report';
     } else if (R.configured) {
       const commPct = ok(S.settings.catCommission[s.category]) ? S.settings.catCommission[s.category] : R.commission;
@@ -1024,16 +1030,17 @@ function buildModel(pk) {
     // и компенсации. Баллы за скидки и программы партнёров в налоговую базу не входят.
     s.taxBase = Math.max(0, s.soldAmt - s.retAmt + s.comp);
     s.tax = taxRate != null ? s.taxBase * taxRate : 0;
-    s.feesTotal = f.commission + f.acquiring + f.logistics + f.storage + f.penalties + f.other;
-    // Прибыль считается только когда известны и себестоимость, и удержания
+    s.feesTotal = f.commission + f.acquiring + f.logistics + f.storage + f.penalties + f.other + s.subscription;
+    // Нулевые продажи не исключают расходы из прибыли.
     s.hasSales = s.soldQty > 0;
-    s.profitKnown = s.hasSales && s.cost.v != null && s.feeSrc !== 'none';
-    s.reason = !s.hasSales ? 'нет продаж в периоде' : s.cost.v == null ? 'нет данных о себестоимости' : s.feeSrc === 'none' ? 'нет данных об удержаниях Ozon' : '';
+    s.financialActivity = !!(s.inReal || s.soldQty || s.retQty || s.net || s.feesTotal || s.ads.total);
+    s.profitKnown = s.financialActivity && s.cogs != null && (s.feeSrc !== 'none' || (!s.soldQty && !s.retQty && !s.net && M.have.adExpenses));
+    s.reason = !s.financialActivity ? 'нет финансовых операций' : s.cogs == null ? 'нет данных о себестоимости' : !s.profitKnown ? 'нет данных об удержаниях Ozon' : '';
     if (s.profitKnown) {
       s.profit = s.net - s.cogs - s.feesTotal - s.ads.total - s.tax;
       s.margin = s.net > 0 ? s.profit / s.net : null;
       s.roi = s.cogs > 0 ? s.profit / s.cogs : null;
-      s.ppu = s.profit / s.soldQty;
+      s.ppu = s.soldQty > 0 ? s.profit / s.soldQty : null;
     } else { s.profit = s.margin = s.roi = s.ppu = null; }
     s.drr = s.net > 0 ? s.ads.total / s.net : null;
     s.buyout = s.soldQty >= 1 ? s.netQty / s.soldQty : null;
@@ -1048,10 +1055,20 @@ function buildModel(pk) {
 
   M.skus = all.sort((a, b) => b.net - a.net);
   M.stock = computeStock(M, stockItems);
-  M.totals = totalsOf(M.skus.filter(s => s.inReal || s.ads.total > 0));
+  // Общие расходы не исчезают, даже если выручка равна нулю; показываем отдельно от SKU.
+  M.unallocated = {
+    income: totalNet > 0 ? 0 : M.sharedIncome,
+    ads: totalNet > 0 ? 0 : M.sharedAds,
+    subscription: totalNet > 0 ? 0 : M.adsSubscription,
+    fees: accNet > 0 ? 0 : sum(['commission', 'acquiring', 'logistics', 'storage', 'penalties', 'other'], k => accUnassigned[k])
+  };
+  M.unallocated.tax = Math.max(0, M.unallocated.income) * (taxRate || 0);
+  M.unallocated.profit = M.unallocated.income - M.unallocated.ads - M.unallocated.subscription - M.unallocated.fees - M.unallocated.tax;
+  M.totals = totalsOf(M.skus.filter(s => s.financialActivity), M.unallocated);
   M.cats = categoriesOf(M.skus);
   M.growth = computeGrowth(M);
-  if (M.sharedAds > 0 && totalNet <= 0) M.notes.push('Расход кампаний «на все товары» не распределён: нет выручки за период.');
+  if (M.unallocated.ads || M.unallocated.subscription || M.unallocated.fees || M.unallocated.income) M.notes.push('Общие начисления без базы распределения включены в итог магазина, но не отнесены к SKU: ' + rub(M.unallocated.profit) + ' (влияние на прибыль).');
+  if (M.totals.partial) M.notes.push('Прибыль частичная: не все затраты по товарам известны.');
   return M;
 }
 function abc(list, f, key) {
@@ -1061,12 +1078,14 @@ function abc(list, f, key) {
   for (const s of pos) { const before = acc; acc += f(s); s[key] = before / total < 0.8 ? 'A' : before / total < 0.95 ? 'B' : 'C'; }
 }
 /** Итоги по набору товаров, с долями выручки по источнику себестоимости. */
-function totalsOf(list) {
+function totalsOf(list, U = {income:0, ads:0, subscription:0, fees:0, tax:0, profit:0}) {
   const T = { count: list.length, net: sum(list, s => s.net), gross: sum(list, s => s.gross), returns: sum(list, s => s.returns), soldQty: sum(list, s => s.soldQty), netQty: sum(list, s => s.netQty), ads: sum(list, s => s.ads.total) };
   const known = list.filter(s => s.profitKnown);
+  T.partial = known.length < list.length;
+  T.net += U.income; T.gross += U.income; T.ads += U.ads;
   T.knownCount = known.length;
-  T.knownNet = sum(known, s => s.net);
-  T.profit = known.length ? sum(known, s => s.profit) : null;
+  T.knownNet = sum(known, s => s.net) + U.income;
+  T.profit = known.length || U.income || U.ads || U.subscription || U.fees ? sum(known, s => s.profit) + U.profit : null;
   T.cogsKnown = sum(list.filter(s => s.cogs != null), s => s.cogs);
   T.cogsProfit = sum(known, s => s.cogs);
   T.netCostKnown = sum(list.filter(s => s.cogs != null), s => s.net);
@@ -1080,20 +1099,20 @@ function totalsOf(list) {
   T.costCount = { report: list.filter(s => s.cost.src === 'report').length, manual: list.filter(s => s.cost.src === 'manual').length, none: list.filter(s => s.cost.src === 'none').length };
   // Разложение для нитки прибыли — только по товарам с известной прибылью
   T.wf = {
-    gross: sum(known, s => s.gross), returns: sum(known, s => s.returns), cogs: sum(known, s => s.cogs),
-    ozon: sum(known, s => s.feesTotal), ads: sum(known, s => s.ads.total), tax: sum(known, s => s.tax), profit: T.profit
+    gross: sum(known, s => s.gross) + U.income, returns: sum(known, s => s.returns), cogs: sum(known, s => s.cogs),
+    ozon: sum(known, s => s.feesTotal - s.subscription) + U.fees, subscription: sum(known, s => s.subscription) + U.subscription, ads: sum(known, s => s.ads.total) + U.ads, tax: sum(known, s => s.tax) + U.tax, profit: T.profit
   };
   T.fees = ['commission', 'acquiring', 'logistics', 'storage', 'penalties', 'other'].reduce((o, k) => (o[k] = sum(known, s => s.fees[k]), o), {});
   return T;
 }
 function categoriesOf(list) {
   const map = {};
-  for (const s of list) if (s.inReal || s.ads.total > 0) (map[s.category] ||= []).push(s);
+  for (const s of list) if (s.financialActivity) (map[s.category] ||= []).push(s);
   return Object.entries(map).map(([name, items]) => {
     const known = items.filter(s => s.profitKnown);
     const profit = known.length ? sum(known, s => s.profit) : null;
     const knownNet = sum(known, s => s.net);
-    return { name, count: items.length, net: sum(items, s => s.net), profit, margin: knownNet > 0 && profit != null ? profit / knownNet : null, partial: known.length < items.filter(s => s.hasSales).length, knownCount: known.length };
+    return { name, count: items.length, net: sum(items, s => s.net), profit, margin: knownNet > 0 && profit != null ? profit / knownNet : null, partial: known.length < items.length, knownCount: known.length };
   }).sort((a, b) => b.net - a.net);
 }
 
@@ -1198,7 +1217,7 @@ function buildInsights(M) {
       ? { cls: 'neg', html: `<b>${nTov(soon.length)}</b> ${plural(soon.length, 'закончится', 'закончатся', 'закончатся')} меньше чем через ${set.stockCrit} дн.: ${soon.slice(0, 3).map(s => '«' + esc(short(s.name)) + '»').join(', ')}${soon.length > 3 ? ' и другие' : ''}.` }
       : { cls: 'pos', html: `Ни один товар не закончится в ближайшие ${set.stockCrit} дн.` });
   } else out.push({ cls: '', html: '<span class="muted">Прогноз обнуления остатков появится после загрузки отчёта «Управление остатками».</span>' });
-  if (M.have.ads && T.drr != null) {
+  if (M.have.adExpenses && T.drr != null) {
     const d = T.drr * 100;
     const where = d > set.drrHigh ? `<b>выше</b> ориентира ${set.drrLow}–${set.drrHigh}%: реклама съедает заметную часть выручки` : d < set.drrLow ? `<b>ниже</b> ориентира ${set.drrLow}–${set.drrHigh}%: есть запас, чтобы тратить на продвижение больше` : `в пределах ориентира ${set.drrLow}–${set.drrHigh}%`;
     out.push({ cls: d > set.drrHigh ? 'neg' : d < set.drrLow ? 'acc' : 'pos', html: `ДРР каталога ${pct(T.drr)} — ${where}.` });
@@ -1278,12 +1297,12 @@ function renderKPI() {
   const cs = T.costShare;
   const noReal = !M.have.sales;
   // Налог по всем товарам с продажами (в том числе без себестоимости) — это сумма к уплате за период
-  const taxSum = sum(M.skus, s => s.tax || 0), taxBase = sum(M.skus, s => s.taxBase || 0);
+  const taxSum = sum(M.skus, s => s.tax || 0) + M.unallocated.tax, taxBase = sum(M.skus, s => s.taxBase || 0) + Math.max(0, M.unallocated.income);
   const lossCount = M.skus.filter(s => s.profitKnown && s.profit < 0).length;
   const attention = new Set([...M.skus.filter(s => s.profitKnown && s.profit < 0).map(s => s.sku), ...(M.stock || []).filter(s => s.stock.status === 'crit').map(s => s.sku)]).size;
   const critCount = (M.stock || []).filter(s => s.stock.status === 'crit').length;
   const profitNote = T.profit == null ? (M.ratesSet || M.have.acc ? 'нет себестоимости ни по одному товару' : '<button class="linkbtn" data-goto-tab="data">задайте удержания Ozon</button>, чтобы посчитать')
-    : `${T.profit >= 0 ? '<span class="pill pos">в плюсе</span>' : '<span class="pill neg">в убытке</span>'}<br>${T.knownNet < T.net - 1 ? `по ${pct(T.knownNet / T.net, 0)} выручки` : 'по всей выручке'}${!M.taxSet ? ', без налога' : ''}`;
+    : `${T.partial ? '<span class="pill warn">неполный расчёт</span>' : T.profit >= 0 ? '<span class="pill pos">в плюсе</span>' : '<span class="pill neg">в убытке</span>'}<br>${T.partial ? 'частичный расчёт' : 'по всем финансовым операциям'}${!M.taxSet ? ', без налога' : ''}`;
   el.innerHTML = `
     <div class="k"><div class="lbl">Выручка</div><div class="val">${noReal ? '—' : rub(T.net)}</div>
       <div class="note">${noReal ? 'нет отчёта о продажах' : `за вычетом возвратов, ${num(T.netQty)} шт`}</div></div>
@@ -1295,8 +1314,8 @@ function renderKPI() {
     <div class="k"><div class="lbl">Налог к уплате</div><div class="val">${noReal || !M.taxSet ? '—' : rub(taxSum)}</div>
       <div class="note">${noReal ? 'нет отчёта о продажах' : !M.taxSet ? '<button class="linkbtn" data-goto-tab="data">задайте ставку налога</button>' : `${num(S.settings.rates.tax, S.settings.rates.tax % 1 ? 1 : 0)}% от доходов ${rub(taxBase)}; Ozon его не удерживает`}</div></div>
     <div class="k"><div class="lbl">Маржа и ROI</div><div class="val">${pct(T.margin)}</div><div class="note">ROI ${pct(T.roi, 0)}${T.profit != null ? ' на вложенную себестоимость' : ''}</div></div>
-    <div class="k"><div class="lbl">Реклама</div><div class="val">${M.have.ads ? rub(T.ads) : '—'}</div>
-      <div class="note">${M.have.ads ? `ДРР ${pct(T.drr)} <span class="pill ${T.drr * 100 > S.settings.drrHigh ? 'neg' : T.drr * 100 < S.settings.drrLow ? 'acc' : 'pos'}">${T.drr * 100 > S.settings.drrHigh ? 'выше нормы' : T.drr * 100 < S.settings.drrLow ? 'ниже нормы' : 'в норме'}</span>` : 'нет отчёта по продвижению за период'}</div></div>
+    <div class="k"><div class="lbl">Реклама</div><div class="val">${M.have.adExpenses ? rub(T.ads) : '—'}</div>
+      <div class="note">${M.have.adExpenses ? `${M.adSource}<br>ДРР ${pct(T.drr)} <span class="pill ${T.drr * 100 > S.settings.drrHigh ? 'neg' : T.drr * 100 < S.settings.drrLow ? 'acc' : 'pos'}">${T.drr * 100 > S.settings.drrHigh ? 'выше нормы' : T.drr * 100 < S.settings.drrLow ? 'ниже нормы' : 'в норме'}</span>` : 'нет отчёта по продвижению за период'}</div></div>
     <div class="k"><div class="lbl">Требуют внимания</div><div class="val ${attention ? 'warn' : ''}">${attention}</div>
       <div class="note">${critCount} с остатком меньше ${S.settings.stockCrit} дн., ${lossCount} в убытке${!M.have.stock ? '<br>остатки не загружены' : ''}</div></div>`;
 }
@@ -1340,7 +1359,7 @@ function renderOverview() {
         <ul class="insights">${ins.map(i => `<li class="${i.cls}"><span>${i.html}</span></li>`).join('')}</ul>
         ${M.notes.map(n => `<p class="small warn" style="margin-top:10px">${esc(n)}</p>`).join('')}</div>
       <div class="grid2">
-        <div class="panel"><div class="panel-head"><h2>Нитка прибыли</h2><p>${T.knownCount && T.knownCount < M.skus.filter(s => s.hasSales).length ? `По ${nTov(T.knownCount)} с известной себестоимостью и удержаниями (${pct(T.knownNet / T.net, 0)} выручки).` : 'Куда уходит выручка.'}</p></div>
+        <div class="panel"><div class="panel-head"><h2>Нитка прибыли</h2><p>${T.partial ? `По ${nTov(T.knownCount)} с известной себестоимостью и удержаниями (${pct(T.knownNet / T.net, 0)} выручки).` : 'Куда уходит выручка.'}</p></div>
           ${T.profit == null ? stub('Появится, когда будут известны себестоимость и удержания Ozon хотя бы по одному товару.') : '<div class="chartbox"><canvas id="chWaterfall"></canvas></div>'}</div>
         <div class="panel"><div class="panel-head"><h2>Тренд по срезам</h2><p>График наполняется только когда вы нажимаете «Сохранить срез» — сам он историю не собирает. Делайте срез после загрузки отчётов за новый период.</p></div>
           ${S.snapshots.length < 2 ? stub(`Сохранено срезов: <b>${S.snapshots.length}</b>. Для линии нужно минимум два.`) : '<div class="chartbox"><canvas id="chTrend"></canvas></div>'}
@@ -1373,7 +1392,7 @@ function renderOverview() {
   // Нитка прибыли (waterfall из «плавающих» столбцов)
   if (T.profit != null) {
     const w = T.wf; let lvl = w.gross; const steps = [['Выручка', w.gross, 'plus']];
-    for (const [l, v] of [['Возвраты', w.returns], ['Себестоимость', w.cogs], ['Услуги Ozon', w.ozon], ['Реклама', w.ads], ['Налог', w.tax]]) { steps.push([l, -v, 'minus', lvl]); lvl -= v; }
+    for (const [l, v] of [['Возвраты', w.returns], ['Себестоимость', w.cogs], ['Услуги Ozon', w.ozon], ['Подписки', w.subscription], ['Реклама', w.ads], ['Налог', w.tax]]) { steps.push([l, -v, 'minus', lvl]); lvl -= v; }
     steps.push(['Прибыль', w.profit, 'res']);
     mkChart('chWaterfall', {
       type: 'bar',
@@ -1475,15 +1494,15 @@ function renderPlan() {
    ===================================================================== */
 /** Денежный итог модели: по всем товарам с продажами, а не только с известной себестоимостью. */
 function moneyOf(M) {
-  const list = M.skus;
+  const list = M.skus, U = M.unallocated;
   const F = {
-    income: sum(list, s => s.net), fees: sum(list, s => s.feesTotal || 0), ads: sum(list, s => s.ads.total), tax: sum(list, s => s.tax || 0),
+    income: M.totals.net, fees: sum(list, s => s.feesTotal - s.subscription) + U.fees, subscription: M.adsSubscription, ads: M.totals.ads, tax: sum(list, s => s.tax || 0) + U.tax,
     cogs: sum(list.filter(s => s.cogs != null), s => s.cogs),
-    noCost: list.filter(s => s.hasSales && s.cogs == null), noFees: list.filter(s => s.hasSales && s.feeSrc === 'none')
+    noCost: list.filter(s => s.financialActivity && s.cogs == null), noFees: list.filter(s => s.financialActivity && !s.profitKnown && s.feeSrc === 'none')
   };
-  F.afterOzon = F.income - F.fees - F.ads;     // примерно столько Ozon перечисляет, за вычетом рекламы
+  F.afterOzon = F.income - F.fees - F.subscription - F.ads;     // примерно столько Ozon перечисляет, за вычетом рекламы
   F.afterTax = F.afterOzon - F.tax;            // остаётся после налога
-  F.profit = F.afterTax - F.cogs;              // чистая прибыль
+  F.profit = M.totals.profit;              // чистая прибыль
   F.noCostNet = sum(F.noCost, s => s.net);
   return F;
 }
@@ -1502,7 +1521,7 @@ function renderFinance() {
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
   const F = moneyOf(M), P = purchasePlan(M);
   const curKey = todayISO().slice(0, 7);
-  const months = periodKeys().map(k => { const MM = buildModel(k); return { k, M: MM, F: moneyOf(MM) }; }).filter(m => m.M.have.sales);
+  const months = periodKeys().map(k => { const MM = buildModel(k); return { k, M: MM, F: moneyOf(MM) }; }).filter(m => m.M.have.sales || m.M.have.acc || m.M.have.adExpenses);
   const full = months.filter(m => m.k < curKey).slice(-3);
   const base = full.length ? full : months.slice(-1);
   const avgIn = base.length ? sum(base, m => m.F.afterTax) / base.length : null;
@@ -1514,34 +1533,38 @@ function renderFinance() {
   // --- 1. Деньги за период ---
   const line = (lbl, v, cls = '', note = '') => `<tr><td>${lbl}${note ? `<div class="small muted">${note}</div>` : ''}</td><td class="num ${cls}">${v}</td></tr>`;
   const warn = [];
-  if (F.noCost.length) warn.push(`Без себестоимости: ${nTov(F.noCost.length)} с выручкой ${rub(F.noCostNet)} — по ним себестоимость не вычтена, прибыль завышена. <button class="linkbtn" data-goto-tab="units">Заполнить</button>`);
+  if (M.unallocated.ads || M.unallocated.subscription || M.unallocated.fees || M.unallocated.income) warn.push('Общие начисления, не отнесённые к SKU, включены в итог магазина: ' + rub(M.unallocated.profit) + ' влияния на прибыль.');
+  if (!M.have.adExpenses) warn.push('Нет источника расходов на рекламу; рекламные расходы неизвестны.');
+  if (M.have.adExpenses && M.sharedAds) warn.push('Расход без SKU распределён пропорционально выручке. Это распределение, а не фактическое начисление по каждому товару.');
+  if (F.noCost.length) warn.push(`Без себестоимости: ${nTov(F.noCost.length)} с выручкой ${rub(F.noCostNet)} — по ним прибыль по ним не рассчитана; итог частичный. <button class="linkbtn" data-goto-tab="units">Заполнить</button>`);
   if (F.noFees.length) warn.push(`Без удержаний Ozon: ${nTov(F.noFees.length)} — <button class="linkbtn" data-goto-tab="data">задайте ставки</button>.`);
   if (!M.taxSet) warn.push('Ставка налога не задана — налог не вычтен. <button class="linkbtn" data-goto-tab="data">Задать ставку</button>');
   const moneyPanel = `<div class="panel"><div class="panel-head"><h2>Деньги за период</h2><p>${esc(periodName[0].toUpperCase() + periodName.slice(1))}. Доходы — как в «Финансы → Документы» Ozon.</p></div>
     <div class="grid2"><div class="tbl"><table><tbody>
       ${line('Доходы', rub(F.income), '', 'реализация минус возвраты, выкупы и компенсации')}
       ${line('− Удержания Ozon', rub(-F.fees), 'neg', 'комиссия за вычетом баллов, логистика, эквайринг, хранение, прочее')}
-      ${line('− Реклама', rub(-F.ads), 'neg')}
+      ${line('− Подписки Ozon', rub(-F.subscription), 'neg', 'отдельно от рекламы')}
+      ${line('− Реклама', rub(-F.ads), 'neg', M.adSource)}
       ${line('= Перечисляет Ozon', rub(F.afterOzon), '', 'примерно, за вычетом рекламы')}
       ${line('− Налог', M.taxSet ? rub(-F.tax) : '—', 'neg', M.taxSet ? `${num(taxRate, taxRate % 1 ? 1 : 0)}% от доходов` : '')}
       ${line('= Остаётся после налога', `<b>${rub(F.afterTax)}</b>`)}
       ${line('− Себестоимость проданного', rub(-F.cogs), 'neg')}
-      ${line('<b>= Чистая прибыль</b>', `<b class="${F.profit < 0 ? 'neg' : 'pos'}">${rub(F.profit)}</b>`, '', F.income > 0 ? `рентабельность ${pct(F.profit / F.income)} от доходов` : '')}
+      ${line(M.totals.partial ? '<b>Прибыль по известным данным</b>' : '<b>= Расчётная прибыль</b>', `<b class="${F.profit < 0 ? 'neg' : 'pos'}">${rub(F.profit)}</b>`, '', M.totals.partial ? 'Не включает товары с неизвестной прибылью; строки доходов и затрат выше относятся ко всему магазину.' : F.income > 0 && F.profit != null ? `рентабельность ${pct(F.profit / F.income)} от доходов` : '')}
     </tbody></table></div>
-    <div>${warn.length ? `<ol class="insights">${warn.map(w => `<li class="warn"><span>${w}</span></li>`).join('')}</ol>` : stub('Все товары с продажами имеют себестоимость и удержания — цифры полные.')}</div></div></div>`;
+    <div>${warn.length ? `<ol class="insights">${warn.map(w => `<li class="warn"><span>${w}</span></li>`).join('')}</ol>` : stub('Для товаров с финансовыми операциями известны себестоимость и удержания.')}</div></div></div>`;
 
   // --- 2. По месяцам ---
   const byMonth = months.length ? `<div class="panel"><div class="panel-head"><h2>По месяцам</h2></div>${table('finMonths', [
       { key: 'k', label: 'Месяц', val: m => m.k, fmt: v => monthLabel(v) },
       { key: 'inc', label: 'Доходы', num: 1, val: m => m.F.income, fmt: v => rub(v) },
-      { key: 'fees', label: 'Ozon', num: 1, val: m => m.F.fees, fmt: v => rub(v) },
+      { key: 'fees', label: 'Ozon (с подписками)', num: 1, val: m => m.F.fees + m.F.subscription, fmt: v => rub(v) },
       { key: 'ads', label: 'Реклама', num: 1, val: m => m.F.ads, fmt: v => rub(v) },
       { key: 'tax', label: 'Налог', num: 1, val: m => m.M.taxSet ? m.F.tax : null, fmt: v => rub(v) },
       { key: 'at', label: 'После налога', num: 1, val: m => m.F.afterTax, fmt: v => rub(v) },
       { key: 'cogs', label: 'Себестоимость', num: 1, val: m => m.F.cogs, fmt: (v, m) => rub(v) + (m.F.noCost.length ? ' <span class="pill warn" title="Есть товары без себестоимости">неполная</span>' : '') },
       { key: 'pr', label: 'Чистая прибыль', num: 1, val: m => m.F.profit, fmt: v => signed(v) },
-      { key: 'mg', label: 'Рентаб.', num: 1, val: m => m.F.income > 0 ? m.F.profit / m.F.income : null, fmt: v => pct(v) }],
-      months, { sort: { key: 'k', dir: 1 }, foot: `<td>Итого</td><td class="num">${rub(sum(months, m => m.F.income))}</td><td class="num">${rub(sum(months, m => m.F.fees))}</td><td class="num">${rub(sum(months, m => m.F.ads))}</td><td class="num">${M.taxSet ? rub(sum(months, m => m.F.tax)) : '—'}</td><td class="num">${rub(sum(months, m => m.F.afterTax))}</td><td class="num">${rub(sum(months, m => m.F.cogs))}</td><td class="num">${signed(sum(months, m => m.F.profit))}</td><td></td>` })}</div>` : '';
+      { key: 'mg', label: 'Рентаб.', num: 1, val: m => m.F.income > 0 && m.F.profit != null && !m.M.totals.partial ? m.F.profit / m.F.income : null, fmt: v => pct(v) }],
+      months, { sort: { key: 'k', dir: 1 }, foot: `<td>Итого</td><td class="num">${rub(sum(months, m => m.F.income))}</td><td class="num">${rub(sum(months, m => m.F.fees + m.F.subscription))}</td><td class="num">${rub(sum(months, m => m.F.ads))}</td><td class="num">${M.taxSet ? rub(sum(months, m => m.F.tax)) : '—'}</td><td class="num">${rub(sum(months, m => m.F.afterTax))}</td><td class="num">${rub(sum(months, m => m.F.cogs))}</td><td class="num">${signed(sum(months, m => m.F.profit))}</td><td></td>` })}</div>` : '';
 
   // --- 3. Налоги по кварталам ---
   // УСН «Доходы» у ИП: налог нарастающим итогом с начала года уменьшается на страховые взносы —
@@ -1670,8 +1693,7 @@ function windowModel(key) {
 }
 /** Прибыль окна: по товарам с продажами (с налогом), минус расходы товаров без продаж (хранение неликвида). */
 function windowProfit(M) {
-  const known = M.skus.filter(s => s.profitKnown), dead = M.skus.filter(s => !s.hasSales);
-  return { profit: sum(known, s => s.profit) - sum(dead, s => Math.max(0, s.feesTotal + s.ads.total)), partial: M.skus.some(s => s.hasSales && !s.profitKnown) };
+  return { profit: M.totals.profit, partial: M.totals.partial };
 }
 function campStats(c, w) {
   const r = { spend: 0, sales: 0, orders: 0, views: 0, clicks: 0 };
@@ -1726,18 +1748,19 @@ async function planDelete(id) { await fetch('/api/store/plan/' + encodeURICompon
 /** Рекомендации на сегодня по правилам плана. [{level, text}] — сначала важные. */
 function planRecs(M7, Mp, camps, G) {
   const R = [], add = (level, text) => R.push({ level, text });
-  for (const s of M7.skus.filter(s => s.profitKnown && s.ppu < 0 && s.netQty >= 2).sort((a, b) => a.profit - b.profit))
+  for (const s of M7.skus.filter(s => s.profitKnown && s.ppu != null && s.ppu < 0 && s.soldQty > 0).sort((a, b) => a.profit - b.profit))
     add('neg', `<b>${esc(short(s.name, 50))}</b> в минусе: ${rub(s.ppu)} с продажи, ${rub(s.profit)} за 7 дней (${num(s.netQty)} шт по ${rub(s.avgPrice)}). Главные расходы: ${mainCosts(s)}. Поднимите цену или снизьте рекламу.`);
-  for (const s of M7.skus.filter(s => !s.hasSales && s.feesTotal + s.ads.total > 50).sort((a, b) => (b.feesTotal + b.ads.total) - (a.feesTotal + a.ads.total)).slice(0, 5)) {
+  for (const s of M7.skus.filter(s => !s.hasSales && s.feesTotal + s.ads.total > 0).sort((a, b) => (b.feesTotal + b.ads.total) - (a.feesTotal + a.ads.total)).slice(0, 5)) {
     const st = S.model.byId[s.sku]?.stock;
-    add('warn', `<b>${esc(short(s.name, 50))}</b>: ${rub(s.feesTotal + s.ads.total)} расходов за 7 дней без продаж${st ? `, остаток ${num(st.available)} шт` : ''} — вывезти или утилизировать, не довозить.`);
+    add('warn', `<b>${esc(short(s.name, 50))}</b>: ${rub(s.feesTotal + s.ads.total)} расходов за 7 дней без продаж${st ? `, остаток ${num(st.available)} шт` : ''} — проверить источники расходов и остатки перед решением о поставке или вывозе.`);
   }
   for (const c of camps) { const [lv, txt] = c.verdict; if (lv === 'neg' || lv === 'warn' || lv === 'pos') add(lv === 'pos' ? 'acc' : lv, `Реклама «${esc(c.name)}»: ${txt}.`); }
   const tot = camps.filter(c => !orderPay(c.name)).reduce((a, c) => ({ spend: a.spend + c.s.d7.spend, sales: a.sales + c.s.d7.sales }), { spend: 0, sales: 0 });
-  if (tot.sales > 0 && tot.spend / tot.sales > G.drr / 100) add('warn', `ДРР всей рекламы за 7 дней ${pct(tot.spend / tot.sales)} — выше цели ${G.drr}%.`);
+  if (tot.sales > 0 && tot.spend / tot.sales > G.drr / 100) add('warn', `ДРР кампаний без ОЗЗ за 7 дней ${pct(tot.spend / tot.sales)} — выше цели ${G.drr}%.`);
   for (const s of (S.model.stock || []).filter(s => s.stock.advice.level === 'neg')) add('neg', `<b>${esc(short(s.name, 50))}</b>: остатка на ${s.stock.days} дн. — ${esc(s.stock.advice.text.replace(/^Пора поставлять: /, 'поставить '))}.`);
   const p7 = windowProfit(M7);
-  if (p7.profit <= 0) add('neg', `За 7 дней магазин ${p7.profit < 0 ? 'в минусе' : 'в нуле'}: ${rub(p7.profit)}${M7.taxSet ? ' после налога' : ''}.`);
+  if (p7.partial) add('warn', 'Прибыль за 7 дней частичная — заполните недостающие себестоимости и удержания.');
+  if (p7.profit != null && !p7.partial && p7.profit <= 0) add('neg', `За 7 дней магазин ${p7.profit < 0 ? 'в минусе' : 'в нуле'}: ${rub(p7.profit)}${M7.taxSet ? ' после налога' : ''}.`);
   if (Mp) {
     const a = M7.totals.net, b = Mp.totals.net;
     if (b > 0 && Math.abs(a / b - 1) >= 0.2) add(a < b ? 'warn' : 'pos', `Выручка за 7 дней ${a < b ? 'упала' : 'выросла'} на ${pct(Math.abs(a / b - 1), 0)}: ${rub(a)} против ${rub(b)}.`);
@@ -1774,30 +1797,31 @@ function renderToday() {
     <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin-bottom:16px">
       ${tile('Выручка', rub(M7.totals.net), delta(M7.totals.net, Mp?.totals.net, rub))}
       ${tile('Продано, шт', num(M7.totals.netQty), delta(M7.totals.netQty, Mp?.totals.netQty, num))}
-      ${tile(`Прибыль${M7.taxSet ? ' после налога' : ''}`, `<span class="${P7.profit < 0 ? 'neg' : ''}">${rub(P7.profit)}</span>`, delta(P7.profit, Pp?.profit, rub) + (P7.partial ? '<div class="small warn">есть товары без себестоимости</div>' : ''))}
-      ${tile(`ДРР рекламы (цель ≤${G.drr}%)`, camps.length ? `<span class="${drr7 > G.drr / 100 ? 'warn' : 'pos'}">${drrFmt(drr7)}</span>` : '—', camps.length ? delta(drr7 * 100, drrP == null ? null : drrP * 100, v => num(v, 1) + ' п.п.', true) : '<div class="small muted">нужны ключи Performance</div>')}
+      ${tile(`Прибыль${M7.taxSet ? ' после налога' : ''}`, `<span class="${P7.profit < 0 ? 'neg' : ''}">${rub(P7.profit)}</span>`, delta(P7.profit, Pp?.profit, rub) + (P7.partial ? '<div class="small warn">прибыль частичная: не все данные известны</div>' : ''))}
+      ${tile(`ДРР без ОЗЗ (цель ≤${G.drr}%)`, camps.length ? `<span class="${drr7 > G.drr / 100 ? 'warn' : 'pos'}">${drrFmt(drr7)}</span>` : '—', camps.length ? delta(drr7 * 100, drrP == null ? null : drrP * 100, v => num(v, 1) + ' п.п.', true) : '<div class="small muted">нужны ключи Performance</div>')}
     </div>
+    <p class="small muted">Финансовый расход на рекламу: ${rub(M7.totals.ads)}; подписки: ${rub(M7.adsSubscription)}. ДРР кампаний выше не включает ОЗЗ.</p>
     <h3>Что сделать сегодня</h3>
     ${recs.length ? `<ol class="insights" style="margin-top:8px">${recs.map(r => `<li class="${r.level}"><span>${r.text}</span></li>`).join('')}</ol>` : stub('Всё по плану: товаров в минусе, неликвида и проблемных кампаний нет.')}</div>`;
 
   // --- 2. Цели плана ---
   const dead = M7.skus.filter(s => !s.hasSales && s.feesTotal + s.ads.total > 0);
   const deadLoss = sum(dead, s => s.feesTotal + s.ads.total);
-  const minus = M7.skus.filter(s => s.profitKnown && s.ppu < 0 && s.netQty >= 2);
+  const minus = M7.skus.filter(s => s.profitKnown && s.profit < 0);
   const campBad2 = camps.filter(c => c.verdict[1].startsWith('ДРР выше'));
   const crit = (S.model.stock || []).filter(s => s.stock.status === 'crit');
   const goalRow = (name, now, goal, good) => `<tr><td>${name}</td><td class="num ${good == null ? '' : good ? 'pos' : 'neg'}">${now}${good ? ' ✓' : ''}</td><td class="num">${goal}</td></tr>`;
   const goals = `<div class="panel"><div class="panel-head"><h2>Цели плана</h2><p>Считаются за последние 7 дней. Пороги можно поменять.</p></div>
     <div class="tbl"><table><thead><tr><th>Показатель</th><th class="num">Сейчас</th><th class="num">Цель</th></tr></thead><tbody>
-      ${goalRow('ДРР всей рекламы (расход / продажи с рекламы)', camps.length ? drrFmt(drr7) : 'нет данных', `≤${G.drr}%`, camps.length && drr7 != null ? drr7 <= G.drr / 100 : null)}
+      ${goalRow('ДРР кампаний без ОЗЗ (расход / продажи с рекламы)', camps.length ? drrFmt(drr7) : 'нет данных', `≤${G.drr}%`, camps.length && drr7 != null ? drr7 <= G.drr / 100 : null)}
       ${goalRow(`Кампании с ДРР выше ${G.campBad}% две недели подряд`, camps.length ? num(campBad2.length) : 'нет данных', '0', camps.length ? !campBad2.length : null)}
-      ${goalRow('Товары в минусе', num(minus.length), '0', !minus.length)}
-      ${goalRow('Потери на неликвиде (расходы без продаж)', rub(deadLoss) + ' за 7 дней', '0', deadLoss < 50)}
+      ${goalRow('Товары в минусе', num(minus.length), '0', P7.partial ? null : !minus.length)}
+      ${goalRow('Расходы SKU без продаж', rub(deadLoss) + ' за 7 дней', '0', deadLoss <= 0)}
       ${goalRow('Товары с остатком меньше 7 дней', num(crit.length), '0', !crit.length)}
-      ${goalRow(`Чистая прибыль за 7 дней${M7.taxSet ? ' после налога' : ''}`, rub(P7.profit), 'в плюсе', P7.profit > 0)}
+      ${goalRow(`Чистая прибыль за 7 дней${M7.taxSet ? ' после налога' : ''}`, rub(P7.profit), 'в плюсе', P7.partial || P7.profit == null ? null : P7.profit > 0)}
     </tbody></table></div>
     <div class="form-row" style="margin-top:12px">
-      <label>Цель ДРР всей рекламы, %<input type="number" min="0" step="0.5" data-goal="drr" value="${G.drr}"></label>
+      <label>Цель ДРР кампаний без ОЗЗ, %<input type="number" min="0" step="0.5" data-goal="drr" value="${G.drr}"></label>
       <label>Плохой ДРР кампании, %<input type="number" min="0" step="0.5" data-goal="campBad" value="${G.campBad}"></label>
       <label>Хороший ДРР кампании, %<input type="number" min="0" step="0.5" data-goal="campGood" value="${G.campGood}"></label></div></div>`;
 
@@ -1820,7 +1844,7 @@ function renderToday() {
       { key: 'loss', label: 'Расходы', num: 1, val: s => s.feesTotal + s.ads.total, fmt: v => `<span class="neg">${rub(-v)}</span>` },
       { key: 'stock', label: 'Остаток, шт', num: 1, val: s => S.model.byId[s.sku]?.stock?.available ?? null, fmt: v => ok(v) ? num(v) : '—' },
       { key: 'main', label: 'Из чего', val: s => mainCosts(s), cell: s => `<td class="small">${mainCosts(s)}</td>` }],
-      dead, { sort: { key: 'loss', dir: -1 } })}<p class="small muted" style="margin-top:8px">Итого ${rub(deadLoss)} за 7 дней (≈${rub(deadLoss / 7 * 30)} в месяц). Если по артикулу мало штук — заявка на вывоз или утилизацию дешевле, чем хранение.</p>` : ''}</div>`;
+      dead, { sort: { key: 'loss', dir: -1 } })}<p class="small muted" style="margin-top:8px">Итого ${rub(deadLoss)} за 7 дней (≈${rub(deadLoss / 7 * 30)} в месяц). Перед вывозом сравните расходы на хранение, стоимость вывоза и ожидаемые продажи.</p>` : ''}</div>`;
 
   // --- 4. Реклама по кампаниям ---
   const W = { w0: win('w0'), w1: win('w1') };
@@ -1891,7 +1915,7 @@ function unitRow(s) {
     // себестоимость — полная за штуку; себестоимость вернувшихся товаров учтена в строке возвратов
     price: s.gross / q, cost: s.cost.v, acq: s.fees.acquiring / q, log: s.fees.logistics / q, stor: s.fees.storage / q,
     ads: s.ads.total / q, comm: s.fees.commission / q, tax: s.tax / q,
-    retpen: (s.returns - (s.cost.v != null ? s.cost.v * s.retQty : 0) + s.fees.penalties) / q, other: s.fees.other / q
+    retpen: (s.returns - (s.cost.v != null ? s.cost.v * s.retQty : 0) + s.fees.penalties) / q, other: (s.fees.other + s.subscription) / q
   };
 }
 function costInput(s) {
@@ -1921,7 +1945,7 @@ function renderUnits() {
         { key: 'net', label: 'Выручка', num: 1, val: s => s.net, fmt: v => rub(v) },
         { key: 'price', label: 'Цена продажи', num: 1, val: s => s.avgPrice, fmt: v => rub(v) },
         { key: 'cost', label: 'Себестоимость, ₽/шт', nosort: 1, cell: s => `<td>${costInput(s)}</td>` }], noCost, { sort: { key: 'net', dir: -1 } })}</div>` : ''}
-    <div class="panel"><div class="panel-head"><h2>Цепочка на единицу товара</h2><p>Всё на одну проданную штуку. Реклама = расход на рекламу по SKU (включая долю кампаний «на все товары») ÷ продажи. Штрафы есть только в отчёте по начислениям.</p></div>
+    <div class="panel"><div class="panel-head"><h2>Цепочка на единицу товара</h2><p>Всё на одну проданную штуку, до вычета возвратов. Реклама — финансовые начисления по SKU и доля общих расходов (по выручке); при отсутствии начислений — оценка. Штрафы есть только в отчёте по начислениям.</p></div>
       <div class="filters">
         <input type="search" id="uQ" placeholder="Название, артикул или SKU" value="${esc(f.q)}" aria-label="Поиск">
         <select id="uCat" aria-label="Категория"><option value="">Все категории</option>${M.cats.map(c => `<option ${f.cat === c.name ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
@@ -1948,7 +1972,7 @@ function renderUnitsTable() {
     { key: 'comm', label: '− Комиссия', ...minus('comm') },
     { key: 'tax', label: '− Налог', ...minus('tax'), title: S.model.taxSet ? '' : 'Ставка налога не задана' },
     { key: 'retpen', label: '− Возвраты и штрафы', ...minus('retpen') },
-    { key: 'other', label: '− Прочее', ...minus('other') },
+    { key: 'other', label: '− Прочее и подписки', ...minus('other') },
     { key: 'ppu', label: '= Прибыль/шт', num: 1, val: s => s.ppu, cell: s => `<td class="num">${s.profitKnown ? `<b class="${s.ppu < 0 ? 'neg' : 'pos'}">${rub(s.ppu, 2)}</b>` : whyNot(s)}</td>` },
     { key: 'margin', label: 'Маржа', num: 1, val: s => s.margin, fmt: (v, s) => s.profitKnown ? pct(v) : '—' },
     { key: 'roi', label: 'ROI', num: 1, val: s => s.roi, fmt: (v, s) => s.profitKnown ? pct(v, 0) : '—' },
@@ -1972,7 +1996,7 @@ function renderProducts() {
 }
 function renderProductsTable() {
   const M = S.model, f = S.ui.filters.products;
-  const rows = M.skus.filter(s => (s.hasSales || s.ads.total > 0 || s.stock) && matchQ(s, f.q) && (!f.cat || s.category === f.cat));
+  const rows = M.skus.filter(s => (s.financialActivity || s.stock) && matchQ(s, f.q) && (!f.cat || s.category === f.cat));
   const fee = k => (v, s) => s.feeSrc === 'none' ? '<span class="faint">?</span>' : rub(v);
   const cols = [
     { key: 'name', label: 'Товар', sticky: 1, val: s => s.name, cell: nameCell },
@@ -2011,7 +2035,7 @@ function productDetail(s) {
   let wf;
   if (!s.hasSales) wf = stub('Нет продаж за период.');
   else {
-    const items = [['Выручка', s.gross, 'plus'], ['Возвраты', -s.returns], ['Себестоимость', s.cogs != null ? -s.cogs : null], ['Комиссия за вычетом баллов', -s.fees.commission], ['Эквайринг', -s.fees.acquiring], ['Логистика', -s.fees.logistics], ['Хранение', -s.fees.storage], ['Штрафы и прочее', -(s.fees.penalties + s.fees.other)], ['Реклама', -s.ads.total], ['Налог', -s.tax], ['Прибыль', s.profit, 'res']];
+    const items = [['Выручка', s.gross, 'plus'], ['Возвраты', -s.returns], ['Себестоимость', s.cogs != null ? -s.cogs : null], ['Комиссия за вычетом баллов', -s.fees.commission], ['Эквайринг', -s.fees.acquiring], ['Логистика', -s.fees.logistics], ['Хранение', -s.fees.storage], ['Штрафы и прочее', -(s.fees.penalties + s.fees.other)], ['Подписки', -s.subscription], ['Реклама', -s.ads.total], ['Налог', -s.tax], ['Прибыль', s.profit, 'res']];
     const max = s.gross || 1;
     wf = items.map(([l, v, t]) => `<div class="wf-row"><span class="muted">${l}</span><span>${ok(v) ? `<div class="wf-bar ${t || ''} ${t === 'res' && v < 0 ? 'neg' : ''}" style="width:${Math.min(100, Math.abs(v) / max * 100)}%"></div>` : ''}</span><span class="num">${ok(v) ? rub(v) : l === 'Прибыль' ? whyNot(s) : l === 'Себестоимость' ? costLink(s.sku) : '—'}</span></div>`).join('')
       + (s.feeSrc === 'none' ? '<p class="small warn" style="margin-top:6px">Удержания Ozon не заданы.</p>' : s.feeSrc === 'rates' ? '<p class="small muted" style="margin-top:6px">Удержания — по ставкам, это оценка.</p>' : '');
@@ -2042,6 +2066,8 @@ function renderAds() {
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
   if (!M.have.ads) { el.innerHTML = `<div class="panel"><h2>Реклама и воронка</h2><div style="margin-top:12px">${stub('Нет отчёта <b>«Аналитика продвижения»</b> за выбранный период. Загрузите его, чтобы увидеть воронку, ДРР по кампаниям и точки роста.')}</div></div>`; return; }
   const C = M.adsCat, G = M.growth, T = M.totals;
+  const attributed = M.campaigns.filter(c => !orderPay(c.tool) && !orderPay(c.name));
+  const attrSpend = sum(attributed, c => c.spend), attrSales = sum(attributed, c => c.sales);
   const steps = [['Показы', C.impr], ['Клики (визиты)', C.clicks], ...(M.adsHasCarts ? [['В корзину', C.carts]] : []), ['Заказано', C.orders]];
   const lg = v => v > 0 ? Math.log10(v + 1) / Math.log10(C.impr + 1) : 0;
   const funnel = steps.map(([l, v], i) => `${i ? `<div class="fconv">конверсия ${pct(steps[i - 1][1] ? v / steps[i - 1][1] : null, 2)}</div>` : ''}
@@ -2053,14 +2079,17 @@ function renderAds() {
         ${M.adsSpendOnly ? stub('Реклама взята из начислений Ozon: там есть только расход — по видам продвижения и, для оплаты за заказ, по товарам. Показы, клики и заказы из рекламы Ozon отдаёт только через Ozon Performance API.') : `<div class="funnel">${funnel}</div>`}
         ${M.have.sales ? `<p class="small muted" style="margin-top:14px">Выкуплено по ${M.salesSrc === 'accruals' ? 'отчёту по начислениям' : 'отчёту о реализации'}: ${num(T.soldQty)} шт, возвращено ${num(T.soldQty - T.netQty)} шт, выкуп ${pct(T.soldQty ? T.netQty / T.soldQty : null)}.</p>` : ''}</div>
       <div class="panel"><div class="panel-head"><h2>Расход и эффективность</h2></div>
-        <dl class="kv" style="font-size:15px"><dt>Расход на рекламу</dt><dd>${rub(C.spend)}</dd>
-          <dt>из них «на все товары»</dt><dd>${rub(M.sharedAds)}</dd>
+        <dl class="kv" style="font-size:15px"><dt>Реклама в финансовом расчёте</dt><dd>${rub(T.ads)}</dd>
+          <dt>Источник финансового расхода</dt><dd>${M.adSource}</dd>
+          <dt>Расход без привязки к SKU</dt><dd>${rub(M.sharedAds)}</dd>
+          <dt>Подписки Ozon (не реклама)</dt><dd>${rub(M.adsSubscription)}</dd>
+          <dt>Расход в отчёте продвижения</dt><dd>${rub(C.spend)}</dd>
           <dt>Продажи в продвижении</dt><dd>${rub(C.sales)}</dd>
-          <dt>ДРР по данным рекламы</dt><dd>${pct(C.sales ? C.spend / C.sales : null)}</dd>
+          <dt>ДРР по кампаниям без ОЗЗ</dt><dd>${pct(!M.adsSpendOnly && attrSales ? attrSpend / attrSales : null)}</dd>
           <dt>ДРР от всей выручки</dt><dd>${pct(T.drr)}</dd>
           <dt>CTR</dt><dd>${pct(C.impr ? C.clicks / C.impr : null, 2)}</dd>
-          <dt>Цена клика</dt><dd>${rub(C.clicks ? C.spend / C.clicks : null, 2)}</dd></dl>
-        <p class="small muted" style="margin-top:10px">Расход кампаний «на все товары» распределён по товарам пропорционально их выручке.</p></div>
+          <dt>Цена клика (без ОЗЗ)</dt><dd>${rub(sum(attributed, c => c.clicks) ? attrSpend / sum(attributed, c => c.clicks) : null, 2)}</dd></dl>
+        <p class="small muted" style="margin-top:10px">Финансовый расход без SKU распределён по выручке (если выручки нет — учтён только в итоге магазина). Расход в отчёте продвижения может отличаться от начислений.</p></div>
     </div>
     ${M.adsSpendOnly ? '' : `<div class="panel"><div class="panel-head"><h2>Точки роста</h2><p>Товары, которые заметно отстают от медианы каталога. Потенциал = недополученные продажи при медианной конверсии × прибыль на единицу. Это ориентир для приоритизации, а не гарантированная сумма.</p></div>
       ${!G.enough ? stub('Для сравнения с медианой нужно минимум 3 товара с рекламными показами за период.') : ''}
@@ -2339,7 +2368,7 @@ document.addEventListener('click', e => {
   if (id === 'snapBtn') {
     const M = S.model; if (!M?.have.sales) return toast('Нечего сохранять: за выбранный период нет отчёта о продажах', 'err');
     const T = M.totals;
-    S.snapshots.push({ ts: new Date().toISOString(), period: S.period, label: S.period === 'all' ? 'все данные' : monthLabel(S.period), revenue: T.net, profit: T.profit, margin: T.margin, drr: M.have.ads ? T.drr : null, knownShare: T.net ? T.knownNet / T.net : null });
+    S.snapshots.push({ ts: new Date().toISOString(), period: S.period, label: S.period === 'all' ? 'все данные' : monthLabel(S.period), revenue: T.net, profit: T.profit, margin: T.margin, drr: M.have.adExpenses ? T.drr : null, knownShare: T.net ? T.knownNet / T.net : null });
     save.snapshots(); toast('Срез сохранён — он появится на графике тренда во вкладке «Обзор»', 'ok');
     if (S.ui.tab === 'overview') renderOverview();
   }
