@@ -77,8 +77,12 @@ function ozonReports() {
     return { key: w.key, label: w.label, from: w.from, to: w.to, datasets: [w.accruals, pa ? pa.ads : w.ads].filter(Boolean) };
   }) : [];
   const campaigns = on.includes('ozonPerf') ? (db.raw.ozonPerf?.campaigns || []).map(c => ({ id: c.id, name: c.name, status: c.status, daily: c.daily })) : [];
+  const comparison = seller.on ? (db.raw.ozon?.comparison || []).map(w=>{
+    const a=perf.on && (db.raw.ozonPerf?.comparison||[]).find(x=>x.key===w.key&&x.from===w.from&&x.to===w.to);
+    return {...w,ads:a?.ads||null,adsAt:a?.at||null};
+  }) : [];
   return {
-    windows, campaigns, config: db.store.ozonConfig || null,
+    comparison, windows, campaigns, config: db.store.ozonConfig || null,
     seller: { on: seller.on, at: seller.at, error: seller.error },
     perf: { on: perf.on, at: perf.at, error: perf.error },
     // Реклама из начислений нужна, только если за этот месяц нет данных Ozon Performance
