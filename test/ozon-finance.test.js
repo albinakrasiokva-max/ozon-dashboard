@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { windowCalc } from '../lib/ozonDigest.js';
-import { accrualsDataset } from '../lib/ozonReports.js';
+import { accrualsDataset, comparisonWindows, comparisonFinance, comparisonFunnel, adsDataset } from '../lib/ozonReports.js';
 
 const html = readFileSync(new URL('../ozon.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
@@ -215,4 +215,50 @@ test('изолированное сравнение: начисления, ст�
   assert.equal(result.funnelRows[12345].orders,3);
   assert.equal(vm.runInContext('compareWindow(set,()=>null,6).missing.length',ctx),1);
   assert.throws(()=>vm.runInContext("set.ads.data.period.to='2026-01-21';compareWindow(set,()=>80,6)",ctx),/Даты/);
+});
+
+test('сравнение API: только завершённые дни по Москве, фиксированные окна не пересекаются',()=>{
+  const w=comparisonWindows(new Date('2026-12-25T17:00:00Z'));
+  assert.equal(w.find(x=>x.key==='switch-before').from,'2026-12-17');
+  assert.equal(w.find(x=>x.key==='switch-after').to,'2026-12-24');
+  assert.equal(w.some(x=>x.key==='switch-after5'),false);
+  assert.equal(comparisonWindows(new Date('2026-12-25T21:00:00Z')).some(x=>x.key==='switch-after5'),true);
+});
+test('сравнение API: начисления, неразнесённая реклама, возвраты, отсутствие даты заказа',()=>{
+  const finance=comparisonFinance([
+    {operation_type_name:'Продажа', amount:700, accruals_for_sale:1000, sale_commission:-300, items:[{sku:1}]},
+    {operation_type_name:'Баллы за скидки',amount:100,items:[{sku:1}]},
+    {operation_type_name:'Возврат',amount:-350,accruals_for_sale:-500,sale_commission:150,items:[{sku:1}]},
+    {operation_type_name:'Оплата за клик',amount:-20,items:[]},
+    {operation_type_name:'Оплата за заказ',amount:-30,items:[{sku:1}]},
+    {operation_type_name:'Подписка Premium',amount:-5,items:[]}
+  ],period);
+  assert.equal(finance.total,395);assert.equal(finance.net,500);
+  assert.equal(finance.cpc,20);assert.equal(finance.cpo,30);assert.equal(finance.spend,50);
+  assert.equal(finance.items[1].ads,30);assert.equal(finance.campaigns[0].spend,20);
+  assert.equal(finance.prior,null);assert.equal(finance.unknownDate,null);
+});
+test('сравнение API: воронка по выбранным датам, неизвестные метрики не нулевые',()=>{
+ const rows=[{sku:1,date:'2026-01-01',qty:2,revenue:1000,views:200},{sku:1,date:'2026-02-01',qty:5,revenue:9999,views:700}];
+ const f=comparisonFunnel(rows,period,{},false);
+ assert.equal(f.total.orders,2);assert.equal(f.total.ordersAmount,1000);
+ assert.equal(f.total.impressions,null);assert.equal(f.total.search,null);assert.equal(f.total.price,500);
+ assert.equal(comparisonFunnel(rows,period,{},true).total.impressions,200);
+});
+test('сравнение API: отложенная продажа без показов сохраняется, тип оплаты не угадывается',()=>{
+ const rows=[{id:3,orders:2,ordersMoney:500},{id:4,moneySpent:10,clicks:3}];
+ const ds=adsDataset(rows,{3:{type:'SKU',skus:[1]},4:{paymentType:'CPC',skus:[1]}},period,{comparison:true});
+ assert.equal(ds.data.campaigns.length,2);assert.equal(ds.data.campaigns[0].tool,'Тип не подтверждён');assert.equal(ds.data.campaigns[1].tool,'Оплата за клик');
+});
+test('сравнение API: выбор периода без подмешивания Excel и без ложных нулей',()=>{
+ const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+ scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+ ctx.input=[{key:'a',finance:{period},funnel:{period},ads:{period}},{key:'b',finance:{period},funnel:{period},ads:null}];
+ const sets=vm.runInContext("compareApiSets(input,['a','b'])",ctx);
+ assert.equal(Object.keys(sets[0]).length,3);assert.equal(Object.keys(sets[1]).length,0);
+});
+
+test('сравнение API: смешанная операция не превращает логистику в рекламу',()=>{
+ const a=comparisonFinance([{operation_type_name:'Логистика',amount:-60,items:[{sku:1}],services:[{name:'Логистика',price:-20},{name:'Оплата за заказ',price:-40}]}],period);
+ assert.equal(a.spend,40);assert.equal(a.cpo,40);assert.equal(a.items[1].ads,40);assert.equal(a.total,-60);
 });
