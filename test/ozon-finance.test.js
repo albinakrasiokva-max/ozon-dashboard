@@ -174,3 +174,45 @@ test('снятый с поставок товар сохраняет истор�
   const result=vm.runInContext("S.datasets=input;S.settings.archived=['1'];const m=buildModel('all');[m.totals.net,purchasePlan(m).qty,m.stock[0].stock.status]",ctx);
   assert.deepEqual(Array.from(result),[600,0,'archived']);
 });
+
+test('изолированное сравнение: начисления, старые заказы, общий расход, воронка', () => {
+  const ctx = vm.createContext({ localStorage: { getItem: () => null }, console });
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const periodText='Период: 16.01.2026 – 20.01.2026';
+  const fin=[{name:'Начисления',merges:[],rows:[
+    [periodText],['ID начисления','Дата начисления','Группа услуг','Тип начисления','SKU','Название товара','Количество','Дата принятия заказа в обработку или оказания услуги','Сумма итого, руб.'],
+    ['a','18.01.2026','Продажи','Сумма реализации',12345,'Товар',2,'14.01.2026',600],
+    ['b','18.01.2026','Продажи','Программы партнёров',12345,'Товар',2,'14.01.2026',20],
+    ['c','18.01.2026','Услуги маркетплейса и штрафы','Пересчёт стоимости услуг',12345,'Товар',2,'14.01.2026',100],
+    ['d','18.01.2026','Услуги маркетплейса и штрафы','Логистика',12345,'Товар',2,'14.01.2026',-180],
+    ['101','18.01.2026','Услуги маркетплейса и штрафы','Оплата за клик',null,'',0,null,-40],
+    ['102','18.01.2026','Услуги маркетплейса и штрафы','Продвижение с оплатой за заказ',null,'',0,null,-30]
+  ]}];
+  const funnel=[{name:'Воронка',merges:[],rows:[
+    [periodText],['Товары','SKU','Продажи','Воронка продаж'],
+    [null,null,'Заказано на сумму','Показы всего','Заказано товаров','Позиция в поиске и каталоге'],
+    ['Итого и среднее',null,700,1000,3,50],['Товар',12345,700,1000,3,50]
+  ]}];
+  const ads=[{name:'Statistics',merges:[],rows:[
+    [periodText],['SKU','Название товара','Инструмент','ID кампании','Расход, ₽','Продажи в продвижении, ₽','Продано товаров, шт','Показы','Клики'],
+    [12345,'Товар','Оплата за клик',101,41,600,2,500,20],
+    [0,'','Оплата за заказ: все товары',0,35,500,1,100,10]
+  ]}];
+  ctx.inputs={fin,funnel,ads};
+  const result=vm.runInContext(`const set={};for(const sh of Object.values(inputs)){const r=compareParse(sh,'fixture');set[r.kind]=r;}
+    compareWindow(set,()=>80,6)`,ctx);
+  assert.equal(result.net,620);
+  assert.equal(result.total,470);
+  assert.equal(result.prior,2);
+  assert.equal(result.spend,70);
+  assert.equal(result.reportSpend,76);
+  assert.equal(result.shared,30);
+  assert.equal(result.rows[12345].ads,40);
+  assert.equal(result.rows[12345].total,500);
+  assert.equal(result.profit,272.8);
+  assert.equal(result.funnel.orders,3);
+  assert.equal(result.funnel.position,50);
+  assert.equal(result.funnelRows[12345].orders,3);
+  assert.equal(vm.runInContext('compareWindow(set,()=>null,6).missing.length',ctx),1);
+  assert.throws(()=>vm.runInContext("set.ads.data.period.to='2026-01-21';compareWindow(set,()=>80,6)",ctx),/Даты/);
+});
