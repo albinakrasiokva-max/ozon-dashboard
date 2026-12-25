@@ -1,0 +1,176 @@
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { windowCalc } from '../lib/ozonDigest.js';
+import { accrualsDataset } from '../lib/ozonReports.js';
+
+const html = readFileSync(new URL('../ozon.html', import.meta.url), 'utf8');
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+const period = { from: '2026-01-01', to: '2026-01-31' };
+const ds = (type, data, p = period) => ({ type, period: p, loadedAt: '2026-02-01', data });
+const item = (sku, sold = {}, fees = {}) => ({
+  sku, name: 'Тест ' + sku, sold: { soldQty: 0, retQty: 0, soldAmt: 0, soldLoyal: 0, retAmt: 0, retLoyal: 0, ...sold }, fees
+});
+const acc = (items, data = {}) => ds('accruals', { items: Object.fromEntries(items.map(it => [it.sku, it])), hasSales: items.some(it => it.sold.soldQty), unassigned: {}, ...data });
+const perf = ds('ads', { campaigns: [{ sku: 1, spend: 900, sales: 1000, impr: 1000, clicks: 50 }] });
+const model = (datasets, costs = { 1: 90 }, pk = 'all') => {
+  const ctx = vm.createContext({ localStorage: { getItem: () => null }, console });
+  scripts.forEach((src, i) => { const script = new vm.Script(src); if (i < 3) script.runInContext(ctx); });
+  ctx.input = { datasets, costs, pk };
+  return vm.runInContext(`S.datasets = input.datasets; S.costs = Object.fromEntries(Object.entries(input.costs).map(([sku,v])=>[sku,{v}]));
+    S.settings.rates.tax = 6; const M = buildModel(input.pk);
+    ({ M, F: moneyOf(M), W: windowProfit(M), U: M.byId[1] ? unitRow(M.byId[1]) : null })`, ctx);
+};
+test('финансовые начисления, не Performance; подписка отдельно; SKU без продаж в прибыли', () => {
+  const a = acc([item(1, { soldQty: 2, soldAmt: 1000, soldLoyal: 100 }, { commission: 300, logistics: 100, ads: 100 }), item(2, {}, { storage: 30 })], { adsOther: 200, adsSub: 50 });
+  const { M, F, W, U } = model([a, perf]);
+  assert.equal(M.totals.ads, 300);
+  assert.equal(M.adsCat.spend, 900);
+  assert.equal(F.subscription, 50);
+  assert.equal(M.byId[2].profit, -30);
+  assert.equal(M.byId[1].profit, 1000 - 180 - 200 - 100 - 300 - 50 - 60);
+  assert.equal(M.totals.profit, 80);
+  assert.equal(F.profit, 80); assert.equal(W.profit, 80);
+  assert.equal(F.afterTax - F.cogs, F.profit);
+  assert.equal(U.price - U.cost - U.acq - U.log - U.stor - U.ads - U.comm - U.tax - U.retpen - U.other, M.byId[1].ppu);
+  const telegram = windowCalc({ accruals: a }, perf, { costs: { 1: 90 }, tax: 6 });
+  assert.equal(telegram.profit, 80);
+});
+test('нет продаж: общие удержания, подписка и реклама не теряются', () => {
+  const a = acc([item(2, {}, { storage: 12 })], { unassigned: { logistics: 11, ads: 8 }, adsOther: 40, adsByCamp: { 1: 20 }, adsSub: 9 });
+  const { M, F, W } = model([a, perf]);
+  assert.equal(M.totals.ads, 68); assert.equal(M.totals.profit, -100);
+  assert.equal(F.profit, -100); assert.equal(W.profit, -100);
+  assert.equal(windowCalc({ accruals: a }, perf, { costs: {}, tax: 6 }).profit, -100);
+});
+test('отсутствие себестоимости помечается как частичный расчёт; возврат отражается', () => {
+  const a = acc([item(1, { retQty: 1, retAmt: 300 }, { logistics: 20 }), item(2, {}, { storage: 8 }), item(3, { soldQty: 1, soldAmt: 500 }, { commission: 100 })]);
+  const { M, F, W } = model([a]);
+  assert.equal(M.byId[1].profit, -230);
+  assert.equal(M.totals.partial, true); assert.equal(F.profit, -238); assert.equal(W.profit, -238);
+});
+test('расход из Performance используется только как оценка непересекающегося периода', () => {
+  const a = acc([item(1, { soldQty: 1, soldAmt: 500 }, { ads: 12 })]);
+  const b = ds('ads', perf.data, { from: '2026-02-01', to: '2026-02-28' });
+  const { M } = model([a, perf, b]);
+  assert.equal(M.totals.ads, 912); assert.match(M.adSource, /оценка/);
+  assert.equal(model([a, perf], {}, '2026-01').M.totals.ads, 12);
+  assert.equal(model([perf]).M.totals.ads, 900);
+});
+test('подписка с SKU классифицируется отдельно от рекламы', () => {
+  const a = accrualsDataset([{ operation_type_name: 'Подписка Premium', amount: -50, items: [{ sku: 1 }] }], period);
+  assert.equal(a.data.adsSub, 50); assert.equal(a.data.items[1].fees.ads, 0);
+});
+
+test('импорт начислений: сумма реализации, возврат, лояльность, компенсация и услуги', () => {
+  const ctx = vm.createContext({ localStorage: { getItem: () => null }, console });
+  scripts.slice(0, 3).forEach(src => vm.runInContext(src, ctx));
+  const h = ['ID начисления','Дата начисления','Группа услуг','Тип начисления','Артикул','SKU','Название товара','Количество','Сумма итого, руб.'];
+  const row = (group, type, amount, qty = 0, sku = 1234567890, id = 42) => [id, '15.01.2026', group, type, '10', sku, 'Тест', qty, amount];
+  ctx.input = [{ name: 'Тест', merges: [], rows: [
+    ['Период: 01.01.2026-31.01.2026'], h,
+    row('Продажи','Сумма реализации', 1000, 2),
+    row('Возвраты','Возврат суммы реализации', -500, 1),
+    row('Продажи','Баллы за скидки', 80),
+    row('Продажи','Программы партнёров', 10),
+    row('Компенсации и декомпенсации','Брак по вине Ozon на складе', 25, 0, null),
+    row('Услуги маркетплейса и штрафы','Вывоз товаров', -35),
+    row('Продвижение и реклама','Оплата за клик', -40, 0, null, 100)
+  ] }];
+  const a = vm.runInContext("PARSERS.find(p=>p.type==='accruals').parse(input,{fileName:'fixture'})", ctx);
+  const it = a.data.items['1234567890'];
+  assert.equal(a.data.hasSales, true);
+  assert.equal(it.sold.soldQty, 2);
+  assert.equal(it.sold.retQty, 1);
+  assert.equal(it.sold.soldAmt, 1010);
+  assert.equal(it.sold.retAmt, 500);
+  assert.equal(it.sold.soldLoyal, 80);
+  assert.equal(it.fees.logistics, 35);
+  assert.equal(it.fees.penalties, 0);
+  assert.equal(a.data.income.compensation, 25);
+  assert.equal(a.data.adsByCamp['100'], 40);
+  const aDs = ds('accruals', a.data);
+  const ad = ds('ads',{ campaigns: [{sku: 1234567890, camp: '100', spend: 80}, {sku: 1234567891, camp: '200', spend: 50}] });
+  const mods = model([aDs, ad], {1234567890: 80});
+  assert.equal(mods.F.afterOzon, 540);
+  assert.equal(mods.M.byId['1234567890'].ads.direct, 40);
+  assert.equal(mods.M.totals.ads, 40);
+});
+test('финансовый расход по ID кампании: одно SKU и неоднозначное соответствие', () => {
+  const a = acc([item(1, { soldQty: 1, soldAmt: 1000 }),item(2, {soldQty: 1, soldAmt: 1000})], {adsByCamp: { 101: 60, 102: 40, 103: 10 }});
+  const ad = ds('ads',{campaigns:[{sku:1,camp:'101',spend:900},{sku:1,camp:'102'},{sku:2,camp:'102'},{sku:3,camp:'103'}]});
+  const {M} = model([a,ad],{1:80,2:80});
+  assert.equal(M.byId[1].ads.direct,60);
+  assert.equal(M.byId[2].ads.direct,0);
+  assert.equal(M.byId[3].ads.direct,10);
+  assert.equal(M.sharedAds,40);
+  assert.equal(M.totals.ads,110);
+  const t = windowCalc({accruals:a}, ad, {costs:{1:80,2:80},tax:6});
+  assert.equal(t.rows.find(x=>x.sku===1).ads,80);
+  assert.equal(t.rows.find(x=>x.sku===2).ads,20);
+  assert.equal(t.rows.find(x=>x.sku===3).ads,10);
+});
+test('API: выплаты партнёров не баллы, доставка партнёрами не доход', () => {
+  const a = accrualsDataset([
+    {operation_type_name:'Продажа', amount:700, accruals_for_sale:1000, sale_commission:-300,items:[{sku:1}]},
+    {operation_type_name:'Баллы за скидки',amount:100,items:[{sku:1}]},
+    {operation_type_name:'Программы партнёров',amount:50,items:[{sku:1}]},
+    {operation_type_name:'Доставка партнёрами',amount:-20,items:[{sku:1}]},
+    {operation_type_name:'Брак по вине Ozon на складе',amount:40,items:[{sku:1}]}
+  ],period);
+  const it = a.data.items[1];
+  assert.equal(it.sold.soldAmt,1050);
+  assert.equal(it.sold.soldQty,1);
+  assert.equal(it.sold.soldLoyal,100);
+  assert.equal(it.fees.logistics,20);
+  assert.equal(it.comp,40);
+});
+
+test('закрытие месяца: выплаты и прошлые выкупы не увеличивают продажи, брак учитывается один раз', () => {
+  const a=acc([item(1,{soldQty:2,soldAmt:800},{logistics:100})],{income:{compensation:40},unassigned:{other:0},byType:{'Вывоз товара':-35}});
+  const statement=ds('settlement',{lines:[
+    {kind:'opening',amount:100},{kind:'work',amount:-100},{kind:'sales',amount:800},
+    {kind:'comp',amount:40},{kind:'external',amount:-20},{kind:'buyout',documentDate:'2025-12-30',posted:'2026-01-02',credit:50,amount:0},
+    {kind:'payment',amount:-200,posted:'2026-01-10'},{kind:'closing',amount:620}
+  ]});
+  const damage=ds('damageReport',{lines:[{sku:1,qty:1,loss:true,amount:40}]});
+  const buy=ds('buyoutDetail',{lines:[{sku:1,qty:1,amount:200}]});
+  const docs=[a,statement,damage,buy];
+  for(const key of ['all','2026-01']){
+    const {M,F}=model(docs,{1:100},key);
+    assert.equal(M.closing[0].safe,true);
+    assert.equal(M.closing[0].docIncome,1090);
+    assert.equal(M.closing[0].paid,200);
+    assert.equal(M.closing[0].removal,35);
+    assert.equal(F.income,1040);
+    assert.equal(F.cogs,400);
+    assert.equal(F.afterOzon,920);
+    assert.equal(M.totals.netQty,3);
+  }
+  assert.equal(a.data.items[1].sold.soldQty,2);
+  statement.data.lines.at(-1).amount=621;
+  const bad=model(docs);
+  assert.equal(bad.M.closing[0].safe,false);
+  assert.equal(bad.F.afterOzon,940);
+});
+test('сверка с API не дублирует выкуп и отклоняет частичный месяц',()=>{
+  const buy=ds('buyoutDetail',{lines:[{sku:1,qty:1,amount:200}]});
+  const a=accrualsDataset([],period,{},buy.data.lines);
+  assert.equal(model([a,buy]).F.income,200);
+  const b=ds('buyoutDetail',{lines:[{sku:2,qty:1,amount:300}]});
+  const check=model([a,b]);
+  assert.equal(check.F.income,200);
+  assert.match(check.M.closing[0].notes.join(' '),/различаются/);
+  buy.period={from:period.from,to:'2026-01-15'};
+  const partial=model([acc([item(1,{soldQty:1,soldAmt:100})]),buy]);
+  assert.equal(partial.F.income,100);
+  assert.equal(partial.M.closing[0].buyouts,null);
+});
+test('снятый с поставок товар сохраняет историю и исключается из закупок',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  ctx.input=[acc([item(1,{soldQty:5,soldAmt:600})]),{type:'stock',loadedAt:period.to,snapshotDate:period.to,data:{items:{1:{sku:1,available:0,inbound:0,avgDaily:2}}}}];
+  const result=vm.runInContext("S.datasets=input;S.settings.archived=['1'];const m=buildModel('all');[m.totals.net,purchasePlan(m).qty,m.stock[0].stock.status]",ctx);
+  assert.deepEqual(Array.from(result),[600,0,'archived']);
+});
