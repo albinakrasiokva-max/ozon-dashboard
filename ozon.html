@@ -930,11 +930,40 @@ if(!Array.isArray(compareSets)||compareSets.length!==2)compareSets=[{},{}];
 let compareMode=LS.get('compareMode','api')==='manual'?'manual':'api';
 let compareKeys=LS.get('compareKeys',['switch-before','switch-after']);
 if(!Array.isArray(compareKeys)||compareKeys.length!==2)compareKeys=['switch-before','switch-after'];
-function compareApiSets(windows,keys){
+let compareAudits=LS.get('compareAudits',{});
+if(!compareAudits||typeof compareAudits!=='object'||Array.isArray(compareAudits))compareAudits={};
+const compareAuditKey=p=>p.from+'|'+p.to;
+const centsEqual=(a,b)=>typeof a==='number'&&typeof b==='number'&&isFinite(a)&&isFinite(b)&&Math.abs(a-b)<.01001;
+function compareFinanceCheck(api,excel){
+  if(!api?.period||!excel?.period||!sameComparePeriod(api.period,excel.period))return 'Периоды не совпадают';
+  if(!centsEqual(api.total,excel.total))return 'Итог начислений не совпадает';
+  if(!centsEqual(api.spend,excel.cpc+excel.cpo+excel.otherAds))return 'Расход рекламы не совпадает';
+  if(!api.items||!excel.items)return 'Нет детализации по SKU';
+  for(const sku of new Set([...Object.keys(api.items),...Object.keys(excel.items)])){
+    if(!centsEqual(api.items[sku]?.total??0,excel.items[sku]?.total??0))return 'Итог начислений по SKU '+sku+' не совпадает';
+  }
+  return null;
+}
+function compareReclassify(a,adv){
+  if(a.source!=='api'||!(a.otherAds>0)||!centsEqual(a.byType?.['NON_ITEM → Продвижение товара'],-a.otherAds)||!Array.isArray(adv.campaigns))return a;
+  const cpc=sum(adv.campaigns.filter(c=>/оплата за клик/.test(norm(c.tool))),c=>c.spend);
+  const cpo=sum(adv.campaigns.filter(c=>/оплата за заказ/.test(norm(c.tool))),c=>c.spend);
+  if(!centsEqual(cpc,a.cpc)||!centsEqual(cpo,a.cpo+a.otherAds)||!centsEqual(sum(adv.campaigns,c=>c.spend),a.spend))return a;
+  return {...a,cpo,otherAds:0,adsReconciled:true};
+}
+function compareApiSets(windows,keys,audits={}){
+
   return keys.map(key=>{
     const w=windows.find(x=>x.key===key);
     if(!w||!w.finance||!w.funnel||!w.ads)return {};
-    return {finance:{data:w.finance,fileName:'Seller API'},ads:{data:w.ads,fileName:'Performance API'},funnel:{data:w.funnel,fileName:'Seller Analytics API'}};
+    const raw=w.finance, candidate=raw.period&&audits[compareAuditKey(raw.period)];
+    let finance=compareReclassify(raw,w.ads);
+    if(candidate){
+      const error=compareFinanceCheck(raw,candidate.data);
+      if(!error)finance={...candidate.data,source:'verifiedExcel',auditNet:raw.net};
+      else finance={...finance,auditError:error};
+    }
+    return {finance:{data:finance,fileName:finance.source==='verifiedExcel'?'Excel (сверка с API)':'Seller API'},ads:{data:w.ads,fileName:'Performance API'},funnel:{data:w.funnel,fileName:'Seller Analytics API'}};
   });
 }
 let compareShowAll = false;
@@ -944,19 +973,29 @@ const comparePeriod = rows => {
   return { from: ruToISO(m[1]), to: ruToISO(m[2]) };
 };
 const sameComparePeriod = (a,b) => a.from === b.from && a.to === b.to;
-function compareFinanceReport(sheets) {
+function compareFinanceReport(sheets, selectedPeriod=null) {
   const sh = sheets.find(s => findRow(s.rows,[/^группа услуг$/, /^тип начисления$/, /^сумма итого/]) >= 0);
   if (!sh) throw new UserError('Не найден отчёт по начислениям.');
   const h = findRow(sh.rows,[/^группа услуг$/, /^тип начисления$/, /^сумма итого/]);
-  const period = comparePeriod(sh.rows);
+  const reportPeriod = comparePeriod(sh.rows);
+  const period=selectedPeriod||reportPeriod;
+  if(period.from<reportPeriod.from||period.to>reportPeriod.to||period.from>period.to)throw new UserError('Отчёт не покрывает весь выбранный период.');
   const head = sh.rows[h].map(norm);
   const col = re => head.findIndex(c => re.test(c));
-  const idx = { id:col(/^id начисления/), sku:col(/^sku$/), name:col(/^название товара/), group:col(/^группа услуг$/), type:col(/^тип начисления$/), qty:col(/^количество/), amount:col(/^сумма итого/), order:col(/^дата принятия заказа/) };
+  const idx = { id:col(/^id начисления/), sku:col(/^sku$/), name:col(/^название товара/), group:col(/^группа услуг$/), type:col(/^тип начисления$/), qty:col(/^количество/), amount:col(/^сумма итого/), order:col(/^дата принятия заказа/), date:col(/^дата начисления$/) };
   if (['id','sku','group','type','qty','amount'].some(k=>idx[k]<0)) throw new UserError('В начислениях не хватает обязательных колонок.');
+  if(selectedPeriod&&idx.date<0)throw new UserError('Нет колонки «Дата начисления».');
+  let selectedRows=0;
   const out = { period, items:{}, net:0, total:0, sold:0, returned:0, prior:0, unknownDate:0, cpc:0, cpo:0, otherAds:0, campaigns:[], byType:{} };
   for (const r of sh.rows.slice(h+1)) {
     const amount = parseNum(r[idx.amount]), group = norm(r[idx.group]), type = norm(r[idx.type]);
     if (amount == null || (!group && !type)) continue;
+    if(selectedPeriod){
+      const rawDate=r[idx.date], date=parseDateAny(typeof rawDate==='number'?Math.floor(rawDate):rawDate);
+      if(!date||date<reportPeriod.from||date>reportPeriod.to)throw new UserError('Некорректная дата начисления в отчёте.');
+      if(date<period.from||date>period.to)continue;
+    }
+    selectedRows++;
     const sku = isSku(r[idx.sku]), qty = parseNum(r[idx.qty]) || 0;
     const it = sku ? (out.items[sku] ||= {sku,name:'',net:0,total:0,sold:0,returned:0,ads:0}) : null;
     if(it) it.name ||= String(r[idx.name] || '');
@@ -978,6 +1017,7 @@ function compareFinanceReport(sheets) {
       else out.campaigns.push({id:String(r[idx.id]??'').trim(), spend:-amount});
     }
   }
+  if(selectedPeriod&&!selectedRows)throw new UserError('Нет начислений за выбранный период.');
   return out;
 }
 function compareFunnelReport(sheets) {
@@ -1037,8 +1077,18 @@ function compareWindow(set, costOf, taxRate) {
   const tax=ok(taxRate)?Math.max(0,a.net)*taxRate/100:null;
   const spend=ok(a.spend)?a.spend:a.cpc+a.cpo+a.otherAds;
   const reportSpend=sum(adv.campaigns,c=>c.spend);
+  let funnel={...f.total}, funnelRows=Object.fromEntries(Object.entries(f.items).map(([k,v])=>[k,{...v}]));
+  let missingImpressions=false;
+  if(f.source==='api'){
+    const allMissing=funnel.impressions===0&&funnel.orders>0;
+    for(const row of Object.values(funnelRows)){
+      if(row.impressions===0&&(allMissing||row.orders>0)){row.impressions=null;missingImpressions=true;}
+    }
+    if(allMissing||missingImpressions){funnel.impressions=null;missingImpressions=true;}
+  }
+  const partialAds=adv.campaigns.some(c=>/оплата за заказ/.test(norm(c.tool))&&c.spend>0&&!(c.orders>0));
   const adStats={clicks:sum(adv.campaigns,c=>c.clicks),impr:sum(adv.campaigns,c=>c.impr),orders:sum(adv.campaigns,c=>c.orders),sales:sum(adv.campaigns,c=>c.sales)};
-  return {source:a.source||'manual',adStats,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel:f.total,funnelRows:f.items};
+  return {source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
 }
 
 </script>
@@ -2554,9 +2604,15 @@ function renderCompare() {
     <button type="button" class="btn" data-compare-choose="${i}">Загрузить 3 отчёта Excel</button><input type="file" id="cmp-file-${i}" data-compare-input="${i}" accept=".xlsx,.csv" multiple hidden>
     <ul class="cmp-upload-list">${Object.entries(kinds).map(([k,label])=>`<li>${label}: ${set[k]?esc(set[k].fileName)+' ('+isoToRu(set[k].data.period.from)+' – '+isoToRu(set[k].data.period.to)+')':'не загружен'}</li>`).join('')}</ul></div>`);
   const windows=S.api?.comparison||[], available=windows.filter(w=>w.finance&&w.funnel&&w.ads);
-  const apiSets=compareApiSets(available,compareKeys);
+  const apiSets=compareApiSets(available,compareKeys,compareAudits);
   const periodText=w=>isoToRu(w.from)+' – '+isoToRu(w.to);
   const controls=compareKeys.map((key,i)=>`<div><label for="cmp-api-${i}">${i?'После':'До'}</label><select id="cmp-api-${i}" data-compare-key="${i}"><option value="">Выберите период</option>${available.map(w=>`<option value="${esc(w.key)}" ${w.key===key?'selected':''}>${esc(w.label)} · ${periodText(w)}</option>`).join('')}</select></div>`);
+  const auditPanels=compareKeys.map((key,i)=>{
+    const w=available.find(x=>x.key===key);if(!w)return '';
+    const entry=compareAudits[compareAuditKey(w.finance.period)], a=apiSets[i].finance.data;
+    const status=!entry?'Не загружен — используется предварительная оценка API.':a.source==='verifiedExcel'?'Сверка пройдена: итог, реклама и начисления по SKU совпадают. Доход и количество реализованных/возвращённых товаров — из Excel.':'Не применён: '+a.auditError;
+    return `<div><p><strong>${i?'После':'До'}: ${periodText(w)}</strong></p><label class="btn">Загрузить начисления Excel<input type="file" data-compare-audit-input="${i}" accept=".xlsx,.csv" hidden></label> ${entry?`<button class="btn" data-compare-audit-clear="${i}">Удалить</button><p class="small muted">${esc(entry.fileName)}</p>`:''}<p class="small ${a.auditError?'warn':'muted'}">${esc(status)}</p></div>`;
+  }).join('');
   let html=`<div class="panel"><div class="panel-head"><h2>Сравнение рекламных стратегий</h2><p>Сравнивайте равные периоды до и после смены рекламы. Себестоимость и налоговый резерв — из настроек. Результат не является причинной оценкой рекламы.</p></div>
     <div class="row"><button class="btn ${compareMode==='api'?'primary':''}" data-compare-mode="api">Автоматически из Ozon</button> <button class="btn ${compareMode==='manual'?'primary':''}" data-compare-mode="manual">Отчёты Excel</button></div></div>`;
   if(compareMode==='api'){
@@ -2564,6 +2620,7 @@ function renderCompare() {
       <p class="small muted">${available.length?'Используются только полные дни по Москве.':'Данные сравнения ещё не получены. После очередной успешной синхронизации они появятся здесь. Пока доступны отчёты Excel.'}</p>
       ${compareKeys.map(key=>available.find(w=>w.key===key)).filter(Boolean).map(w=>`<p class="small muted">${esc(w.label)}: Seller ${esc(timeRu(w.at))} · Performance ${esc(timeRu(w.adsAt))}</p>`).join('')}
       ${S.api?.seller?.error||S.api?.perf?.error?'<p class="small warn">Один из API сообщил об ошибке. Данные могут быть устаревшими.</p>':''}</div>`;
+    if(auditPanels)html+=`<div class="panel"><div class="panel-head"><h2>Финансовая сверка с Excel</h2><p>Загрузите отчёт по начислениям для каждого периода (можно за более широкий диапазон). Данные проверяются по API при каждой синхронизации и хранятся только в этом браузере. Реклама и воронка остаются из API.</p></div><div class="grid2">${auditPanels}</div></div>`;
   }else html+=`<div class="panel"><p class="small muted">Разобранные отчёты хранятся в этом браузере отдельно от основных данных. Месячные отчёты и сервер не меняются.</p><button class="btn" data-compare-clear>Очистить отчёты сравнения</button></div><div class="grid2">${panels.join('')}</div>`;
   const sets=compareMode==='api'?apiSets:compareSets;
   try {
@@ -2577,6 +2634,10 @@ function renderCompare() {
     const table=(heading,rows)=>`<div class="panel"><div class="panel-head"><h2>${heading}</h2></div><p class="small muted" style="margin-bottom:8px">До: ${period(a.period)} · После: ${period(b.period)}</p><div class="tbl cmp-summary"><table><thead><tr><th>Показатель</th><th>${period(a.period)}</th><th>${period(b.period)}</th><th>Разница</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     let notes=[];
     if(compareMode==='api')notes.push('Предварительные начисления API: отдельные выкупы маркетплейсом не включены, даты исходных заказов и часть воронки недоступны. Комиссии и расходы рассчитаны по операциям; итог не заменяет сверку с закрывающими документами. Performance может не отражать весь расход ОЗЗ.');
+    if(compareMode==='api'&&[a,b].some(x=>x.source!=='verifiedExcel'))notes.push('Без сверки Excel доход, количество продаж/возвратов и налоговый резерв предварительные: API и отчёт по начислениям могут по-разному классифицировать скидки и корректировки.');
+    if([a,b].some(x=>x.adsReconciled))notes.push('Неуточнённое продвижение отнесено к оплате за заказ по совпадающим расходам двух API; итог рекламы не изменился.');
+    if([a,b].some(x=>x.missingImpressions))notes.push('Seller API вернул нулевые показы при наличии заказов: показы недостоверны и отображаются прочерком.');
+    if([a,b].some(x=>x.partialAds))notes.push('В статистике ОЗЗ есть расходы без отражённых продаж: рекламные метрики частичные и не подходят для оценки прироста от ОЗЗ.');
     if(!ok(a.cpc)||!ok(b.cpc))notes.push('Разбивка рекламы по инструментам не согласуется с суммой услуг одного из периодов; показан только общий расход по доступным начислениям.');
     if(daysIncl(a.period.from,a.period.to)!==daysIncl(b.period.from,b.period.to)) notes.push('Длительность периодов неодинакова — сравнение суммарных показателей неравноценно.');
     if(b.period.to>=todayISO()||a.period.to>=todayISO())notes.push('Последний день может быть неполным.');
@@ -2586,10 +2647,10 @@ function renderCompare() {
     html+=`<div class="panel"><ul class="small muted">${notes.map(x=>'<li>'+esc(x)+'</li>').join('')}</ul></div>`;
     html+=table('Финансовый результат по начислениям',[
       line('Доход после возвратов',a.net,b.net),line('Реклама: оплата за клик',a.cpc,b.cpc),line('Реклама: оплата за заказ',a.cpo,b.cpo),
-      line('Вся реклама по начислениям',a.spend,b.spend),line('Расход в аналитике продвижения',a.reportSpend,b.reportSpend),
+      line('Прочая / неуточнённая реклама',a.otherAds,b.otherAds),line('Вся реклама по начислениям',a.spend,b.spend),line('Расход в аналитике продвижения',a.reportSpend,b.reportSpend),
       line('Расхождение статистики и начислений',a.reportSpend-a.spend,b.reportSpend-b.spend),line('Расход без однозначного SKU',a.shared,b.shared),
       line('Итого начислено Ozon',a.total,b.total),line('Известная себестоимость',a.cost,b.cost),line('Налоговый резерв',a.tax,b.tax),
-      line(a.missing.length||b.missing.length||compareMode==='api'?'Частичная расчётная прибыль':'Расчётная прибыль',a.profit,b.profit),
+      line(a.missing.length||b.missing.length||[a,b].some(x=>x.source==='api')?'Частичная расчётная прибыль':'Расчётная прибыль',a.profit,b.profit),
       line('Реализовано единиц',a.sold,b.sold,num),line('Возвраты, единиц',a.returned,b.returned,num),
       line('Реализации по заказам до начала периода',a.prior,b.prior,num),line('Продажи с неизвестной датой заказа',a.unknownDate,b.unknownDate,num)
     ].join(''));
@@ -2623,6 +2684,16 @@ function renderCompare() {
     }).join('')}</tbody></table></div></div>`;
   } catch(e){html+=stub(esc(e.message));}
   el.innerHTML=html;
+}
+async function loadCompareAudit(file,period){
+  try{
+    if(!window.XLSX)await waitLibs();
+    const data=compareFinanceReport((await readBook(file)).sheets,period);
+    compareAudits[compareAuditKey(period)]={data,fileName:file.name};
+    LS.set('compareAudits',compareAudits);
+    toast('Отчёт загружен. Проверьте результат сверки.','ok');
+  }catch(e){toast(e.message,'err');}
+  if(S.ui.tab==='compare')renderCompare();
 }
 async function loadCompareFiles(i,files){
   try {
@@ -2705,6 +2776,11 @@ document.addEventListener('click', e => {
   if(e.target.id==='closingUpload') return document.getElementById('fileInput').click();
   const t = e.target;
   const cm=t.closest('[data-compare-mode]'); if(cm){compareMode=cm.dataset.compareMode;LS.set('compareMode',compareMode);return renderCompare();}
+  const auditClear=t.closest('[data-compare-audit-clear]');if(auditClear){
+    const w=(S.api?.comparison||[]).find(w=>w.key===compareKeys[+auditClear.dataset.compareAuditClear]);
+    if(w?.finance?.period){delete compareAudits[compareAuditKey(w.finance.period)]; LS.set('compareAudits',compareAudits);renderCompare();}
+    return;
+  }
   if(t.closest('[data-compare-clear]')){if(window.confirm('Очистить только отчёты сравнения рекламы в этом браузере?')){compareSets=[{},{}];LS.set('compareSets',compareSets);return renderCompare();}return;}
   const compareChoose=t.closest('[data-compare-choose]'); if(compareChoose) return document.getElementById('cmp-file-'+compareChoose.dataset.compareChoose).click();
   const tab = t.closest('.tabs button'); if (tab) return goTab(tab.dataset.tab);
@@ -2745,6 +2821,11 @@ document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.compareKey !== undefined) {compareKeys[+t.dataset.compareKey]=t.value;LS.set('compareKeys',compareKeys);return renderCompare();}
   if (t.dataset.compareShowAll !== undefined) { compareShowAll=t.checked; return renderCompare(); }
+  if(t.dataset.compareAuditInput!==undefined){
+    const file=t.files[0], w=(S.api?.comparison||[]).find(w=>w.key===compareKeys[+t.dataset.compareAuditInput]);
+    if(file&&w?.finance?.period)loadCompareAudit(file,{...w.finance.period});
+    return;
+  }
   if (t.dataset.compareInput !== undefined) { const files=[...t.files]; if(files.length) loadCompareFiles(+t.dataset.compareInput,files); return; }
   if (t.dataset.archiveSku) {
     const archived = new Set(S.settings.archived || []);

@@ -262,3 +262,56 @@ test('сравнение API: смешанная операция не прев�
  const a=comparisonFinance([{operation_type_name:'Логистика',amount:-60,items:[{sku:1}],services:[{name:'Логистика',price:-20},{name:'Оплата за заказ',price:-40}]}],period);
  assert.equal(a.spend,40);assert.equal(a.cpo,40);assert.equal(a.items[1].ads,40);assert.equal(a.total,-60);
 });
+
+test('сверка сравнения: Excel за широкий диапазон, проверка по SKU и отсутствие двойного списания',()=>{
+ const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+ scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+ ctx.fixture=[{name:'Начисления',rows:[
+  ['Период: 16.12.2026-20.12.2026'],
+  ['ID начисления','Дата начисления','Группа услуг','Тип начисления','SKU','Название товара','Количество','Дата принятия заказа','Сумма итого, руб.'],
+  ['x','16.12.2026','Продажи','Сумма реализации',12345,'Товар',1,'16.12.2026',999],
+  ['a','17.12.2026','Продажи','Сумма реализации',12345,'Товар',2,'16.12.2026',600],
+  ['b','17.12.2026','Услуги','Логистика',12345,'Товар',0,null,-100],
+  ['c','18.12.2026','Услуги','Продвижение с оплатой за заказ',null,'',0,null,-30]
+ ]}];
+ ctx.p={from:'2026-12-17',to:'2026-12-20'};
+ const result=vm.runInContext(`
+  const e=compareFinanceReport(fixture,p);
+  const a={...e,source:'api',net:400,sold:1,cpo:0,otherAds:30,spend:30,byType:{'NON_ITEM → Продвижение товара':-30}};
+  const ads={period:p,campaigns:[{tool:'Оплата за заказ',spend:30,orders:0,impr:100}]};
+  const f={period:p,source:'api',total:{orders:3,impressions:0},items:{12345:{sku:12345,orders:3,impressions:0}}};
+  const w={key:'a',finance:a,ads,funnel:f};
+  const audits={[compareAuditKey(p)]:{data:e,fileName:'fixture.xlsx'}};
+  const verified=compareApiSets([w],['a'],audits)[0];
+  const raw=compareApiSets([w],['a'])[0];
+  ({verified:compareWindow(verified,()=>80,6),raw:compareWindow(raw,()=>80,6),
+    invalid:compareFinanceCheck(a,{...e,items:{12345:{total:499}}}),
+    wrongTotal:compareFinanceCheck(a,{...e,total:471}),
+    wrongAds:compareFinanceCheck(a,{...e,cpo:31}),
+    notReclassified:compareReclassify(a,{campaigns:[{tool:'Оплата за заказ',spend:29}]}).otherAds,
+    original:a.cpo,originalImpressions:f.total.impressions})
+ `,ctx);
+ assert.equal(result.verified.source,'verifiedExcel');
+ assert.equal(result.verified.total,470);
+ assert.equal(result.verified.net,600);
+ assert.equal(result.verified.sold,2);
+ assert.equal(result.verified.tax,36);
+ assert.equal(result.verified.profit,274);
+ assert.equal(result.verified.spend,30);
+ assert.equal(result.verified.shared,30);
+ assert.equal(result.verified.funnel.impressions,null);
+ assert.equal(result.verified.funnelRows[12345].impressions,null);
+ assert.equal(result.verified.partialAds,true);
+ assert.equal(result.raw.cpo,30);
+ assert.equal(result.raw.otherAds,0);
+ assert.equal(result.raw.adsReconciled,true);
+ assert.equal(result.raw.tax,24);
+ assert.equal(result.original,0);
+ assert.equal(result.originalImpressions,0);
+ assert.match(result.invalid,/SKU/);
+ assert.match(result.wrongTotal,/Итог/);
+ assert.match(result.wrongAds,/рекламы/);
+ assert.equal(result.notReclassified,30);
+ assert.throws(()=>vm.runInContext("compareFinanceReport(fixture,{from:'2026-12-15',to:p.to})",ctx),/не покрывает/);
+ assert.throws(()=>vm.runInContext("fixture[0].rows[2][1]='';compareFinanceReport(fixture,p)",ctx),/Некорректная дата/);
+});
