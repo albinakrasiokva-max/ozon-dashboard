@@ -315,3 +315,36 @@ test('сверка сравнения: Excel за широкий диапазо�
  assert.throws(()=>vm.runInContext("compareFinanceReport(fixture,{from:'2026-12-15',to:p.to})",ctx),/не покрывает/);
  assert.throws(()=>vm.runInContext("fixture[0].rows[2][1]='';compareFinanceReport(fixture,p)",ctx),/Некорректная дата/);
 });
+
+test('сравнение SKU: аналитика CPC и ОЗЗ без распределения общего расхода, отсутствующие метрики',()=>{
+ const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+ scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+ const data=vm.runInContext(`(()=>{
+  const p={from:'2026-12-16',to:'2026-12-20'};
+  const a={period:p,total:300,net:500,cpc:20,cpo:30,otherAds:0,
+    sold:2,returned:0,items:{12345:{sku:12345,name:'Товар',sold:2,returned:0,total:350,net:500,ads:0}},
+    campaigns:[{id:'1',spend:20},{id:'2',spend:30}]};
+  const adv={period:p,campaigns:[{sku:12345,camp:'1',tool:'Оплата за клик',spend:20,clicks:5,orders:2,sales:500},
+    {sku:0,camp:'2',tool:'Оплата за заказ: все товары',spend:35,clicks:9,orders:3,sales:1000}]};
+  const f={period:p,total:{orders:2,impressions:100},items:{12345:{sku:12345,orders:2,impressions:100,visits:10,cardCarts:3,position:40}}};
+  const w=compareWindow({finance:{data:a},ads:{data:adv},funnel:{data:f}},()=>80,6);
+  const m=compareSkuMetrics(w,12345), missing=compareSkuMetrics(w,99999);
+  return {w,m,missing,absent:compareAdBreakdown([{tool:'Оплата за клик',spend:20,clicks:null,orders:2}]).cpc};
+ })()`,ctx);
+ assert.equal(data.w.shared,30);
+ assert.equal(data.w.spend,50);
+ assert.equal(data.w.reportSpend,55);
+ assert.equal(data.m.allocated,20);
+ assert.equal(data.m.profit,140);
+ assert.equal(data.w.profit,110);
+ assert.equal(data.m.reportCpc,20);
+ assert.equal(data.m.reportCpo,null);
+ assert.equal(data.w.adByTool.cpo.spend,35);
+ assert.equal(data.m.cpc,4);
+ assert.equal(data.m.orderRate,.02);
+ assert.equal(data.m.cardCartRate,.3);
+ assert.equal(data.missing.orderRate,null);
+ assert.equal(data.missing.allocated,undefined);
+ assert.equal(data.absent.cpc,null);
+ assert.equal(data.absent.drr,null);
+});
