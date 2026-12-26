@@ -193,7 +193,33 @@ th.sticky-col{z-index:3;background:var(--raised)}
 #tab-compare .cmp-upload-list{overflow-wrap:anywhere}
 #tab-compare select{width:100%;max-width:100%;min-width:0}
 #tab-compare .row{display:flex;flex-wrap:wrap;gap:8px}
-#tab-compare .cmp-sku-name{min-width:190px;max-width:350px;overflow-wrap:anywhere}
+#tab-compare .cmp-sku-name{overflow-wrap:anywhere}
+#tab-compare .cmp-products{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,540px),1fr));gap:16px}
+#tab-compare .cmp-product{min-width:0}
+#tab-compare .cmp-product .cmp-summary{margin-top:12px}
+#tab-compare .cmp-product th:first-child{width:40%}
+#tab-compare .cmp-product td{white-space:normal}
+#tab-compare .cmp-product th{white-space:normal}
+#tab-compare .cmp-summary table{table-layout:fixed}
+#tab-compare .cmp-summary th,#tab-compare .cmp-summary td{overflow-wrap:anywhere}
+@media print{
+  body:has(#tab-compare:not([hidden])){--bg:#fff;--surface:#fff;--raised:#f2f3f6;--line:#c9cbd2;--line-soft:#dfe1e6;--text:#18202d;--muted:#424956;--faint:#555;--accent:#344581;--accent-soft:#e8ebf6;--pos:#185e43;--neg:#962f2f;--warn:#805500;color-scheme:light;background:#fff;color:var(--text);font-size:10pt}
+  body:has(#tab-compare:not([hidden])) .tabs,body:has(#tab-compare:not([hidden])) .controls,body:has(#tab-compare:not([hidden])) #kpi,body:has(#tab-compare:not([hidden])) #dataStamp,body:has(#tab-compare:not([hidden])) #toasts{display:none!important}
+  body:has(#tab-compare:not([hidden])) main,body:has(#tab-compare:not([hidden])) .top{padding:0!important;margin:0!important}
+  #tab-compare:not([hidden]),#tab-compare .cmp-products{display:block!important}
+  #tab-compare .panel{margin:0 0 8pt;padding:8pt;box-shadow:none;overflow:visible!important}
+  #tab-compare .btn,#tab-compare input,#tab-compare select,#tab-compare .cmp-screen-only{display:none!important}
+  #tab-compare .cmp-summary{overflow:visible!important;max-height:none!important}
+  #tab-compare .cmp-summary table{display:table!important;width:100%!important;table-layout:fixed}
+  #tab-compare .cmp-summary thead{display:table-header-group!important}
+  #tab-compare .cmp-summary tbody{display:table-row-group!important}
+  #tab-compare .cmp-summary tr{display:table-row!important;break-inside:avoid}
+  #tab-compare .cmp-summary th,#tab-compare .cmp-summary td{display:table-cell!important;position:static!important;font-size:9pt;padding:4pt 5pt;white-space:normal!important;overflow-wrap:anywhere}
+  #tab-compare .cmp-summary th:first-child{width:37%}
+  #tab-compare .cmp-summary td[data-col]::before{display:none!important}
+  #tab-compare h2,#tab-compare h3{break-after:avoid}
+  #tab-compare .cmp-product{break-inside:auto}
+}
 @media(max-width:620px){
   #tab-compare .cmp-summary table,#tab-compare .cmp-summary tbody{display:block;width:100%}
   #tab-compare .cmp-summary thead{display:none}
@@ -1021,7 +1047,7 @@ function compareFinanceReport(sheets, selectedPeriod=null) {
   return out;
 }
 function compareFunnelReport(sheets) {
-  const metrics={ordersAmount:'заказано на сумму', position:'позиция в поиске и каталоге', impressions:'показы всего', search:'показы в поиске и каталоге', visits:'посещения карточки товара', carts:'добавления в корзину всего', orders:'заказано товаров', buyouts:'выкуплено товаров', price:'средняя цена'};
+  const metrics={ordersAmount:'заказано на сумму', position:'позиция в поиске и каталоге', impressions:'показы всего', search:'показы в поиске и каталоге', visits:'посещения карточки товара', carts:'добавления в корзину всего', cardCarts:'добавления из карточки в корзину', orders:'заказано товаров', buyouts:'выкуплено товаров', price:'средняя цена'};
   const sh=sheets.find(s=>findRow(s.rows,[/^заказано на сумму$/, /^показы всего$/, /^заказано товаров$/])>=0);
   if(!sh) throw new UserError('Не найдена воронка продаж с показами и заказами.');
   const h=findRow(sh.rows,[/^заказано на сумму$/, /^показы всего$/, /^заказано товаров$/]);
@@ -1048,6 +1074,31 @@ function compareParse(sheets, fileName) {
   const r=parser.parse(sheets,{fileName,typeLabel:'Аналитика продвижения',sheet:''});
   return {kind:'ads',data:{period:r.period,campaigns:r.data.campaigns},fileName};
 }
+// Отсутствие строки/метрики не является нулевым расходом или нулём показов.
+function compareAdBreakdown(campaigns){
+  const kinds={cpc:[],cpo:[],other:[]};
+  for(const c of campaigns){
+    const tool=norm(c.tool), k=/оплата за клик/.test(tool)?'cpc':/оплата за заказ/.test(tool)?'cpo':'other';
+    kinds[k].push(c);
+  }
+  const total=(rows,k)=>rows.length&&rows.every(r=>typeof r[k]==='number'&&isFinite(r[k]))?sum(rows,r=>r[k]):null;
+  return Object.fromEntries(Object.entries(kinds).map(([k,rs])=>{
+    const spend=total(rs,'spend'),clicks=total(rs,'clicks'),orders=total(rs,'orders'),sales=total(rs,'sales');
+    return [k,{spend,clicks,orders,sales,cpc:k==='cpc'&&spend!=null&&clicks>0?spend/clicks:null,
+      drr:spend!=null&&sales>0?spend/sales:null,costPerUnit:spend!=null&&orders>0?spend/orders:null}];
+  }));
+}
+function compareSkuMetrics(w,id){
+  const f=w.funnelRows[id], r=w.rows[id], ad=w.skuAds[id];
+  const ratio=(x,y)=>ok(x)&&ok(y)&&y>0?x/y:null;
+  return {orders:f?.orders,ordersAmount:f?.ordersAmount,price:f?.price,
+    impressions:f?.impressions,search:f?.search,position:f?.position>0?f.position:null,
+    visits:f?.visits,carts:f?.carts,orderRate:ratio(f?.orders,f?.impressions),
+    cardCartRate:ratio(f?.cardCarts,f?.visits),sold:r?.sold,returned:r?.returned,
+    allocated:r?.ads,profit:r?.profit,ppu:r?.ppuBeforeAds,
+    reportCpc:ad?.cpc?.spend,reportCpo:ad?.cpo?.spend,cpc:ad?.cpc?.cpc,
+    reportedDrr:ad?.cpc?.drr,maxCpc:r?.maxCpc,maxDrr:r?.maxDrr};
+}
 function compareWindow(set, costOf, taxRate) {
   const a=set.finance?.data, f=set.funnel?.data, adv=set.ads?.data;
   if(!a||!f||!adv) return null;
@@ -1070,7 +1121,7 @@ function compareWindow(set, costOf, taxRate) {
     row.ppuBeforeAds=q>0&&row.beforeAds!=null?row.beforeAds/q:null;
     // Только CPC: нельзя использовать заказы ОЗЗ или двойную атрибуцию.
     const cpc=adv.campaigns.filter(c=>+c.sku===row.sku&&/оплата за клик/.test(norm(c.tool)));
-    const clicks=sum(cpc,c=>c.clicks), orders=sum(cpc,c=>c.orders), sales=sum(cpc,c=>c.sales);
+    const {clicks,orders,sales}=compareAdBreakdown(cpc).cpc;
     row.maxCpc=clicks>0&&orders>0&&row.ppuBeforeAds!=null?Math.max(0,row.ppuBeforeAds)*orders/clicks:null;
     row.maxDrr=sales>0&&orders>0&&row.ppuBeforeAds!=null?Math.max(0,row.ppuBeforeAds)*orders/sales:null;
   }
@@ -1087,8 +1138,12 @@ function compareWindow(set, costOf, taxRate) {
     if(allMissing||missingImpressions){funnel.impressions=null;missingImpressions=true;}
   }
   const partialAds=adv.campaigns.some(c=>/оплата за заказ/.test(norm(c.tool))&&c.spend>0&&!(c.orders>0));
+  const adByTool=compareAdBreakdown(adv.campaigns), skuAds={};
+  for(const sku of new Set(adv.campaigns.map(c=>+c.sku).filter(x=>x>0))){
+    skuAds[sku]=compareAdBreakdown(adv.campaigns.filter(c=>+c.sku===sku));
+  }
   const adStats={clicks:sum(adv.campaigns,c=>c.clicks),impr:sum(adv.campaigns,c=>c.impr),orders:sum(adv.campaigns,c=>c.orders),sales:sum(adv.campaigns,c=>c.sales)};
-  return {source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
+  return {source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
 }
 
 </script>
@@ -2614,7 +2669,7 @@ function renderCompare() {
     return `<div><p><strong>${i?'После':'До'}: ${periodText(w)}</strong></p><label class="btn">Загрузить начисления Excel<input type="file" data-compare-audit-input="${i}" accept=".xlsx,.csv" hidden></label> ${entry?`<button class="btn" data-compare-audit-clear="${i}">Удалить</button><p class="small muted">${esc(entry.fileName)}</p>`:''}<p class="small ${a.auditError?'warn':'muted'}">${esc(status)}</p></div>`;
   }).join('');
   let html=`<div class="panel"><div class="panel-head"><h2>Сравнение рекламных стратегий</h2><p>Сравнивайте равные периоды до и после смены рекламы. Себестоимость и налоговый резерв — из настроек. Результат не является причинной оценкой рекламы.</p></div>
-    <div class="row"><button class="btn ${compareMode==='api'?'primary':''}" data-compare-mode="api">Автоматически из Ozon</button> <button class="btn ${compareMode==='manual'?'primary':''}" data-compare-mode="manual">Отчёты Excel</button></div></div>`;
+    <div class="row"><button class="btn ${compareMode==='api'?'primary':''}" data-compare-mode="api">Автоматически из Ozon</button> <button class="btn ${compareMode==='manual'?'primary':''}" data-compare-mode="manual">Отчёты Excel</button> <button class="btn" type="button" data-compare-print>Печать / PDF</button></div></div>`;
   if(compareMode==='api'){
     html+=`<div class="panel"><div class="panel-head"><h2>Периоды из API</h2><p>Обновляются при обычной синхронизации; не запускают рекламные кампании.</p></div><div class="grid2">${controls.join('')}</div>
       <p class="small muted">${available.length?'Используются только полные дни по Москве.':'Данные сравнения ещё не получены. После очередной успешной синхронизации они появятся здесь. Пока доступны отчёты Excel.'}</p>
@@ -2629,7 +2684,7 @@ function renderCompare() {
     if(!a||!b){el.innerHTML=html+stub(compareMode==='api'?'Выберите два доступных периода с данными обоих API.':'Загрузите начисления, аналитику продвижения и воронку для обоих периодов.');return;}
     if(a.period.to>=b.period.from)throw new UserError('Первый период должен закончиться до начала второго.');
     const fmt=(v,fun)=>ok(v)?fun(v):'—';
-    const line=(name,x,y,fn=v=>rub(v,2))=>`<tr class="${/расчётная прибыль/i.test(name)?'cmp-priority':''}"><td>${esc(name)}</td><td class="num" data-col="До">${fmt(x,fn)}</td><td class="num" data-col="После">${fmt(y,fn)}</td><td class="num" data-col="Разница">${ok(x)&&ok(y)?fmt(y-x,fn):'—'}</td></tr>`;
+    const line=(name,x,y,fn=v=>rub(v,2),diffFn=fn)=>`<tr class="${/расчётная прибыль/i.test(name)?'cmp-priority':''}"><td>${esc(name)}</td><td class="num" data-col="До">${fmt(x,fn)}</td><td class="num" data-col="После">${fmt(y,fn)}</td><td class="num" data-col="Разница">${ok(x)&&ok(y)?fmt(y-x,diffFn):'—'}</td></tr>`;
     const period=p=>isoToRu(p.from)+' – '+isoToRu(p.to);
     const table=(heading,rows)=>`<div class="panel"><div class="panel-head"><h2>${heading}</h2></div><p class="small muted" style="margin-bottom:8px">До: ${period(a.period)} · После: ${period(b.period)}</p><div class="tbl cmp-summary"><table><thead><tr><th>Показатель</th><th>${period(a.period)}</th><th>${period(b.period)}</th><th>Разница</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     let notes=[];
@@ -2672,16 +2727,42 @@ function renderCompare() {
     html+=table('Статистика рекламных отчётов',[
       line('Показы',a.adStats.impr,b.adStats.impr,num),line('Клики',a.adStats.clicks,b.adStats.clicks,num),line('Продано в продвижении (шт.)',a.adStats.orders,b.adStats.orders,num),line('Продажи в продвижении',a.adStats.sales,b.adStats.sales)
     ].join(''));
-    const allIds=[...new Set([...Object.keys(a.rows),...Object.keys(b.rows),...Object.keys(a.funnelRows),...Object.keys(b.funnelRows)])];
+    html+=table('Рекламные отчёты по инструментам',[
+      line('Расход CPC (статистика)',a.adByTool.cpc.spend,b.adByTool.cpc.spend),
+      line('Расход ОЗЗ (статистика)',a.adByTool.cpo.spend,b.adByTool.cpo.spend),
+      line('Расход: прочий / тип неизвестен',a.adByTool.other.spend,b.adByTool.other.spend),
+      line('Расхождение CPC с начислениями',ok(a.adByTool.cpc.spend)&&ok(a.cpc)?a.adByTool.cpc.spend-a.cpc:null,ok(b.adByTool.cpc.spend)&&ok(b.cpc)?b.adByTool.cpc.spend-b.cpc:null),
+      line('Расхождение ОЗЗ с начислениями',ok(a.adByTool.cpo.spend)&&ok(a.cpo)?a.adByTool.cpo.spend-a.cpo:null,ok(b.adByTool.cpo.spend)&&ok(b.cpo)?b.adByTool.cpo.spend-b.cpo:null),
+      line('Средняя стоимость клика CPC',a.adByTool.cpc.cpc,b.adByTool.cpc.cpc),
+      line('ДРР CPC в продвижении',a.adByTool.cpc.drr,b.adByTool.cpc.drr,pct,v=>num(v*100,2)+' п. п.'),
+      line('ДРР ОЗЗ в продвижении',a.adByTool.cpo.drr,b.adByTool.cpo.drr,pct,v=>num(v*100,2)+' п. п.')
+    ].join(''));
+    const allIds=[...new Set([...Object.keys(a.rows),...Object.keys(b.rows),...Object.keys(a.funnelRows),...Object.keys(b.funnelRows),...Object.keys(a.skuAds),...Object.keys(b.skuAds)])];
     const archived=new Set((S.settings.archived||[]).map(String));
-    const active=id=>!archived.has(id) && [a,b].some(w=>w.rows[id] && (w.rows[id].sold||w.rows[id].returned||w.rows[id].total||w.rows[id].ads) || w.funnelRows[id] && (w.funnelRows[id].impressions||w.funnelRows[id].orders));
+    const active=id=>!archived.has(id) && [a,b].some(w=>w.rows[id] && (w.rows[id].sold||w.rows[id].returned||w.rows[id].total||w.rows[id].ads) || w.funnelRows[id] && (w.funnelRows[id].impressions||w.funnelRows[id].orders) || w.skuAds[id]&&Object.values(w.skuAds[id]).some(m=>m.spend||m.orders||m.clicks));
     const ids=allIds.filter(id=>compareShowAll||active(id)).sort((x,y)=>Number(archived.has(x))-Number(archived.has(y)) || (b.funnelRows[y]?.orders||0)-(b.funnelRows[x]?.orders||0));
-    const cell=(v,fun)=>`<td class="num">${fmt(v,fun)}</td>`;
-    const fmt2=v=>rub(v,2);
-    html+=`<div class="panel"><div class="panel-head"><h2>Сравнение по SKU</h2><p>Прибыль на единицу — до рекламы. Общие расходы на рекламу не распределены: они остаются в результате магазина. Порог CPC и ДРР — оценка по исторической CPC-конверсии первого периода, без запаса прибыли.</p></div><label class="small"><input type="checkbox" data-compare-show-all ${compareShowAll?'checked':''}> Показать архив и товары без активности (${allIds.length-allIds.filter(active).length})</label><p class="small muted" style="margin:8px 0">Финансовый результат магазина включает все SKU, независимо от фильтра. На телефоне таблица товаров прокручивается вправо.</p><div class="tbl"><table><thead><tr><th>Товар</th><th>Заказано до</th><th>Заказано после</th><th>Прибыль/шт до рекламы: до</th><th>После</th><th>Порог CPC</th><th>Порог ДРР CPC</th></tr></thead><tbody>${ids.map(id=>{
-      const x=a.rows[id],y=b.rows[id],f=a.funnelRows[id],g=b.funnelRows[id];
-      return `<tr><td class="cmp-sku-name">${esc((x?.name||y?.name||f?.name||g?.name||'Товар').slice(0,66))}<div class="small muted">SKU ${esc(id)}${archived.has(id)?' · снят с поставок':''}</div></td>${cell(f?.orders,num)}${cell(g?.orders,num)}${cell(x?.ppuBeforeAds,fmt2)}${cell(y?.ppuBeforeAds,fmt2)}${cell(x?.maxCpc,fmt2)}${cell(x?.maxDrr,pct)}</tr>`;
-    }).join('')}</tbody></table></div></div>`;
+    html+=`<div class="panel"><div class="panel-head"><h2>Сравнение по SKU</h2><p>Прибыль после только однозначно распределённой рекламы не является полной прибылью товара, если есть общий расход. ОЗЗ «Все товары» без SKU не распределяем. Порог CPC и ДРР — историческая оценка без запаса прибыли и без общей рекламы. Прочерк — показатель отсутствует или не определён. Для конверсии «Карточка → корзина» в ранее загруженном Excel может потребоваться повторная загрузка воронки.</p></div>
+      <p class="small muted">Расход без однозначного SKU: до ${rub(a.shared,2)}, после ${rub(b.shared,2)}. Он уже вычтен из прибыли магазина; не вычитается повторно из SKU.</p>
+      <label class="small cmp-screen-only"><input type="checkbox" data-compare-show-all ${compareShowAll?'checked':''}> Показать архив и товары без активности (${allIds.length-allIds.filter(active).length})</label>
+      <p class="small muted">Финансовый результат магазина включает все SKU независимо от фильтра.</p></div>`;
+    const rate=v=>pct(v,2);
+    html+=`<div class="cmp-products">${ids.map(id=>{
+      const x=compareSkuMetrics(a,id),y=compareSkuMetrics(b,id);
+      const name=a.rows[id]?.name||b.rows[id]?.name||a.funnelRows[id]?.name||b.funnelRows[id]?.name||'Товар';
+      const metrics=[
+        ['Заказано, шт.', 'orders',num],['Сумма заказов','ordersAmount'],['Средняя цена в отчёте','price'],
+        ['Все показы','impressions',num],['Показы в поиске','search',num],['Позиция в поиске (меньше — лучше)','position',num],
+        ['Посещения карточки','visits',num],['Добавления в корзину','carts',num],
+        ['Заказы / все показы','orderRate',rate],['Карточка → корзина','cardCartRate',rate],
+        ['Реализовано, шт.','sold',num],['Возвраты, шт.','returned',num],
+        ['Реклама по начислениям (распределено)','allocated'],['CPC: расход по статистике','reportCpc'],['ОЗЗ: расход по статистике SKU','reportCpo'],
+        ['Прибыль после распределённой рекламы','profit'],['Прибыль/шт до рекламы','ppu'],
+        ['Средняя стоимость клика CPC','cpc'],['ДРР CPC в продвижении','reportedDrr',rate],
+        ['Порог CPC','maxCpc'],['Порог ДРР CPC','maxDrr',rate]
+      ];
+      const rows=metrics.map(([label,k,fn])=>line(label,x[k],y[k],fn,fn===rate?v=>num(v*100,2)+' п. п.':fn)).join('');
+      return `<article class="panel cmp-product"><h3 class="cmp-sku-name">${esc(name)}</h3><p class="small muted">SKU ${esc(id)}${archived.has(id)?' · снят с поставок':''} · ${period(a.period)} / ${period(b.period)}</p><div class="tbl cmp-summary"><table><thead><tr><th>Показатель</th><th>До</th><th>После</th><th>Разница</th></tr></thead><tbody>${rows}</tbody></table></div></article>`;
+    }).join('')}</div>`;
   } catch(e){html+=stub(esc(e.message));}
   el.innerHTML=html;
 }
@@ -2775,6 +2856,7 @@ function setCost(sku, raw) {
 document.addEventListener('click', e => {
   if(e.target.id==='closingUpload') return document.getElementById('fileInput').click();
   const t = e.target;
+  if(t.closest('[data-compare-print]')) return window.print();
   const cm=t.closest('[data-compare-mode]'); if(cm){compareMode=cm.dataset.compareMode;LS.set('compareMode',compareMode);return renderCompare();}
   const auditClear=t.closest('[data-compare-audit-clear]');if(auditClear){
     const w=(S.api?.comparison||[]).find(w=>w.key===compareKeys[+auditClear.dataset.compareAuditClear]);
