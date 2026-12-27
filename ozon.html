@@ -2932,6 +2932,46 @@ async function loadCompareFiles(i,files){
   if(S.ui.tab==='compare')renderCompare();
 }
 
+function priceDelta(current,previous,key){
+  const a=current?.[key],b=previous?.[key];
+  if(!Number.isFinite(a)||!Number.isFinite(b))return null;
+  return Math.round((a-b)*100)/100;
+}
+function pricePositionLabel(d){
+  return d===null?'—':d===0?'Без изменений':d<0?'Выше на '+Math.abs(d):'Ниже на '+d;
+}
+function priceCompareRows(active,sorted){
+  const grouped=new Map();
+  for(const r of sorted){if(!grouped.has(r.sku))grouped.set(r.sku,[]);grouped.get(r.sku).push(r);}
+  return active.map(s=>{
+    const observations=grouped.get(String(s.sku))||[],a=observations[0],b=observations.find(x=>x.day<a?.day);
+    const changes=Object.fromEntries(['buyer','seller','competitor','boost','position'].map(key=>[key,priceDelta(a,b,key)]));
+    return {sku:String(s.sku),name:s.name||String(s.sku),a,b,changes};
+  });
+}
+function priceTrendMarkup(history,sku){
+  const points=history.filter(r=>r.sku===sku&&/^\d{4}-\d{2}-\d{2}$/.test(r.day)&&Number.isFinite(Date.parse(r.day))).sort((a,b)=>a.day.localeCompare(b.day));
+  const series=[['buyer','Цена сайта','#a7a4ff'],['seller','Цена реализации','#65c8a3'],['competitor','Конкурент','#e5ac59']];
+  const all=points.flatMap(p=>series.map(([k])=>p[k]).filter(Number.isFinite));
+  if(!all.length)return '<p class="muted">Пока нет сохранённых цен по этому товару.</p>';
+  const lo=Math.max(0,Math.min(...all)*0.9), hi=Math.max(lo+1,Math.max(...all)*1.1);
+  const start=Date.parse(points[0].day), end=Date.parse(points.at(-1).day);
+  const x=p=>start===end?360:70+(Date.parse(p.day)-start)/(end-start)*580;
+  const y=v=>200-(v-lo)/(hi-lo)*168;
+  const lines=series.map(([k,label,color])=>{
+    let path='',drawing=false,dots='';
+    for(const p of points){
+      const v=p[k];if(!Number.isFinite(v)){drawing=false;continue;}
+      const xx=x(p).toFixed(2),yy=y(v).toFixed(2);
+      path+=(drawing?' L':' M')+xx+' '+yy;drawing=true;
+      dots+=`<circle cx="${xx}" cy="${yy}" r="4" fill="${color}"><title>${esc(p.day)} · ${esc(label)}: ${esc(String(v))} ₽</title></circle>`;
+    }
+    return `<path d="${path}" fill="none" stroke="${color}" stroke-width="2.5"/>${dots}`;
+  }).join('');
+  const grid=[0,.25,.5,.75,1].map(t=>{const v=lo+(hi-lo)*t,yy=y(v);return `<line x1="70" x2="650" y1="${yy}" y2="${yy}" stroke="currentColor" opacity=".15"/><text x="63" y="${yy+4}" text-anchor="end" font-size="12" fill="currentColor">${Math.round(v)} ₽</text>`;}).join('');
+  const dates=start===end?`<text x="360" y="225" text-anchor="middle" fill="currentColor" font-size="12">${esc(points[0].day)}</text>`:`<text x="70" y="225" text-anchor="start" fill="currentColor" font-size="12">${esc(points[0].day)}</text><text x="650" y="225" text-anchor="end" fill="currentColor" font-size="12">${esc(points.at(-1).day)}</text>`;
+  return `<div class="filters">${series.map(([k,label,color])=>`<span class="small"><span style="display:inline-block;width:12px;height:3px;vertical-align:middle;background:${color};margin-right:5px"></span>${esc(label)}</span>`).join('')}</div><svg viewBox="0 0 700 240" style="width:100%;max-height:320px" role="img" aria-label="Динамика цен по датам, в рублях">${grid}${lines}${dates}</svg><p class="small muted">По датам наблюдений. Пропущенные значения не считаются нулём.</p>`;
+}
 function renderPrices(){
   const el=$('#tab-prices');
   const M=S.model;
@@ -2947,6 +2987,19 @@ function renderPrices(){
   const value=v=>v==null?'—':esc(String(v));
   const indexList=['Без индекса','Невыгодный','Умеренный','Выгодный','Супер-выгодный'];
   const names=new Map(active.map(s=>[String(s.sku),s.name||String(s.sku)]));
+  const changes=priceCompareRows(active,sorted);
+  const changeNumber=(d,suffix=' ₽')=>d===null?'—':(d>0?'+':'')+esc(d.toLocaleString('ru-RU',{maximumFractionDigits:2}))+suffix;
+  const comparisons=changes.map(({sku,name,a,b,changes:c})=>{
+    const pair=a&&b?esc(b.day)+' → '+esc(a.day):'Нужны два замера';
+    const index=a?.index&&b?.index?esc(b.index)+(a.index===b.index?'':' → '+esc(a.index)):'—';
+    let advice=!b?'Внести следующий замер':c.position===null?'Уточнить позицию в обоих замерах':c.position<0?'Позиция улучшилась; проверить заказы и прибыль':c.position>0?'Позиция ухудшилась; проверить показы, остатки и конкурентов':'Позиция стабильна; продолжать наблюдение';
+    if(b&&c.boost>0&&c.position>0)advice='Бустинг вырос, позиция снизилась — проверить другие факторы';
+    return `<tr><td>${esc(name)}<div class="small muted">SKU ${esc(sku)}</div></td><td>${pair}</td><td class="num">${changeNumber(c.buyer)}</td><td class="num">${changeNumber(c.seller)}</td><td class="num">${changeNumber(c.competitor)}</td><td>${index}</td><td class="num">${changeNumber(c.boost,' п.п.')}</td><td class="${c.position<0&&c.position!==null?'pos':c.position>0?'warn':''}">${esc(pricePositionLabel(c.position))}</td><td>${esc(advice)}</td></tr>`;
+  }).join('');
+  const trendSku=names.has(S.ui.filters.priceTrend)?S.ui.filters.priceTrend:active.length?String(active[0].sku):'';
+  const audits=M.monthAudits||[];
+  const auditText=audits.length?(audits.every(a=>a.verified)?'Доход и количество по начислениям API сверены с Excel; расходы и выкупы из API.':'Есть несверенные начисления API. Прибыль и ориентир цены предварительные.'):'Сверка начислений API за выбранный период не подтверждена. Проверьте источники во вкладке «Финансы и закупки».';
+
   function cells(r){
     return `<td>${value(r?.day)}</td><td class="num">${money(r?.buyer)}</td><td class="num">${money(r?.seller)}</td><td class="num">${money(r?.competitor)}</td><td>${value(r?.index)}</td><td class="num">${r?.boost==null?'—':value(r.boost)+'%'}</td><td class="num">${value(r?.position)}</td>`;
   }
@@ -2970,12 +3023,23 @@ function renderPrices(){
   <label>Бустинг, %<br><input name="boost" type="number" min="0" step="0.1"></label>
   <label>Позиция в поиске<br><input name="position" type="number" min="1" step="1"></label>
   </div><div class="filters"><button type="submit" class="btn" ${active.length?'':'disabled'}>Сохранить наблюдение</button><button type="button" id="priceExport" class="btn" ${history.length?'':'disabled'}>Скачать историю CSV</button></div></form></div>
-  <div class="panel"><div class="panel-head"><h2>Последние наблюдения и экономика</h2><p>Реклама и прибыль на штуку — по выбранному финансовому периоду. Ориентир нулевой прибыли вычисляется по исторической цене продажи и прибыли при неизменных расходах на штуку; это не точная минимальная цена при новой ставке, комиссии или налоговой базе.</p></div>
+  <div class="panel"><div class="panel-head"><h2>Последние наблюдения и экономика</h2><p>Реклама и прибыль на штуку — по выбранному финансовому периоду, а не только после смены рекламной стратегии. <b>${esc(auditText)}</b> Ориентир нулевой прибыли вычисляется по исторической цене продажи и прибыли при неизменных расходах на штуку; это не точная минимальная цена при новой ставке, комиссии или налоговой базе.</p></div>
   <div class="tbl"><table><thead><tr><th>Товар</th><th>Дата</th><th>Цена сайта</th><th>Цена реализации</th><th>Конкурент</th><th>Индекс</th><th>Бустинг</th><th>Позиция</th><th>Реклама/шт</th><th>Прибыль/шт</th><th>Ориентир нуля, ₽</th><th>Рекомендация</th></tr></thead><tbody>${summary||'<tr><td colspan="12">Нет активных товаров в данных выбранного периода.</td></tr>'}</tbody></table></div></div>
+  <div class="panel"><div class="panel-head"><h2>Изменения с предыдущего наблюдения</h2><p>Сравнение двух последних дат по каждому SKU: рост бустинга — в процентных пунктах; меньший номер позиции лучше. Это наблюдение, а не доказательство влияния рекламы.</p></div>
+  <div class="tbl"><table><thead><tr><th>Товар</th><th>Периоды</th><th>Δ цена сайта</th><th>Δ реализация</th><th>Δ конкурент</th><th>Индекс</th><th>Δ бустинг</th><th>Δ позиция</th><th>Рекомендация</th></tr></thead><tbody>${comparisons||'<tr><td colspan="9">Нет товаров.</td></tr>'}</tbody></table></div></div>
+  <div class="panel"><div class="panel-head"><h2>Динамика цен</h2></div><div class="filters"><label>Товар<br><select id="priceTrendSku">${active.map(s=>`<option value="${esc(String(s.sku))}" ${String(s.sku)===trendSku?'selected':''}>${esc(s.name||String(s.sku))}</option>`).join('')}</select></label></div><div id="priceTrendChart">${priceTrendMarkup(sorted,trendSku)}</div></div>
   <div class="panel"><div class="panel-head"><h2>История</h2><p>Одна запись на товар и дату. Повторное сохранение за ту же дату требует подтверждения.</p></div>
   <div class="tbl"><table><thead><tr><th>Товар</th><th>Дата</th><th>Цена сайта</th><th>Цена реализации</th><th>Конкурент</th><th>Индекс</th><th>Бустинг</th><th>Позиция</th></tr></thead><tbody>${sorted.map(r=>`<tr><td>${esc(names.get(r.sku)||r.sku)}</td>${cells(r)}</tr>`).join('')||'<tr><td colspan="8">Записей пока нет.</td></tr>'}</tbody></table></div></div></div>`;
   const form=el.querySelector('form');
   if(draft)for(const [k,v] of Object.entries(draft))if(form.elements.namedItem(k))form.elements.namedItem(k).value=v;
+  const trend=el.querySelector('#priceTrendSku');
+  trend.addEventListener('change',()=>{S.ui.filters.priceTrend=trend.value;el.querySelector('#priceTrendChart').innerHTML=priceTrendMarkup(sorted,trend.value);});
+  const refill=()=>{
+    const r=history.find(x=>x.sku===form.elements.namedItem('sku').value&&x.day===form.elements.namedItem('day').value);
+    for(const key of ['buyer','seller','competitor','boost','position','index'])form.elements.namedItem(key).value=r?.[key]??'';
+  };
+  form.elements.namedItem('sku').addEventListener('change',refill);
+  form.elements.namedItem('day').addEventListener('change',refill);
   form.addEventListener('submit',e=>{
     e.preventDefault();
     const fd=new FormData(form);
