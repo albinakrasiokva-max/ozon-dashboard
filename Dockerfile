@@ -10,6 +10,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY index.html ozon.html server.js reviews-bot.js settings.json ./
 COPY lib ./lib
+COPY scripts/ozon-ozz-probe.mjs ./scripts/ozon-ozz-probe.mjs
 
 # Данные (база, файлы документов, настройки) — на постоянном диске /data
 ENV NODE_ENV=production \
