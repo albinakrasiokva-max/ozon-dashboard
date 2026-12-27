@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { periodOzz, allocateOzzAccruals, allocateOzzComparison } from './lib/ozonOzz.js';
+import { periodOzz, allocateVerifiedAccruals, allocateVerifiedComparison } from './lib/ozonOzz.js';
 import { loadEnv } from './lib/env.js';
 import { getDb, saveDb } from './lib/db.js';
 import { getSettings } from './lib/settings.js';
@@ -73,7 +73,7 @@ function ozonReports() {
   const seller = part('ozon'), perf = part('ozonPerf');
   const ozz = perf.on ? db.raw.ozonPerf?.ozz : null;
   const samePeriod = (a,b) => a?.from === b?.from && a?.to === b?.to;
-  const alloc = (ds, ads) => ds?.type === 'accruals' ? allocateOzzAccruals(ds, periodOzz(ozz, ds.period), ads?.data?.campaigns) : ds;
+  const alloc = (ds, ads) => ds?.type === 'accruals' ? allocateVerifiedAccruals(ds, periodOzz(ozz, ds.period), ads) : ds;
   // Окна вкладки «План»: начисления продавца + реклама Performance (если есть), иначе реклама из начислений
   const perfWin = on.includes('ozonPerf') ? db.raw.ozonPerf?.windows || [] : [];
   const windows = seller.on ? (db.raw.ozon?.windows || []).map(w => {
@@ -84,7 +84,7 @@ function ozonReports() {
   const comparison = seller.on ? (db.raw.ozon?.comparison || []).map(w=>{
     const a=perf.on && (db.raw.ozonPerf?.comparison||[]).find(x=>x.key===w.key&&x.from===w.from&&x.to===w.to);
     const detail=periodOzz(ozz,w.finance?.period);
-    const finance=allocateOzzComparison(w.finance,detail,a?.ads?.campaigns);
+    const finance=allocateVerifiedComparison(w.finance,detail,a?.ads);
     return {...w,ads:a?.ads||null,adsAt:a?.at||null,ozz:detail,ozzFinance:finance===w.finance?null:finance};
   }) : [];
   return {
