@@ -373,3 +373,50 @@ test('сверенная реклама API сохраняется вместе 
   assert.equal(v.cpcAllocated,20);assert.equal(v.ozzAllocated,30);assert.equal(v.rows[12345].ads,50);assert.equal(v.rows[12345].total,800);assert.equal(v.rows[12345].profit,601);
   assert.equal(result.original,850);assert.equal(result.originalShared,2);assert.equal(result.partial,true);assert.equal(result.wrong,true);assert.equal(result.already,true);
 });
+
+test('сверка месяца: Excel исправляет доход, продажи и возвраты, не меняя начислено и выкупы API', () => {
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const api={...acc([item(1,{soldQty:2,retQty:1,soldAmt:400,retAmt:20,soldLoyal:120},{commission:80,logistics:50,ads:30})],
+    {byType:{'POSTING':500},adsOther:0,adsSub:40,unassigned:{},income:{buyout:0,compensation:0},buyouts:[{sku:1,qty:1,amount:100}]}),source:'api',id:'api-example'};
+  api.data.items[1].buyout=100;
+  const excel=acc([item(1,{soldQty:2,soldAmt:400},{ads:30})],{byType:{'Продажи':500},adsSub:40,adsOther:0,income:{buyout:0,compensation:0}});
+  ctx.input={api,excel};
+  const result=vm.runInContext('monthAudit(input.api,input.excel)',ctx);
+  assert.equal(result.verified,true);
+  assert.equal(result.ds.data.items[1].sold.soldAmt,500);
+  assert.equal(result.ds.data.items[1].sold.retQty,0);
+  assert.equal(result.ds.data.items[1].sold.soldQty,3);
+  assert.equal(result.ds.data.items[1].sold.soldLoyal,0);
+  assert.equal(result.ds.data.items[1].buyout,100);
+  assert.equal(api.data.items[1].sold.soldQty,2);
+  assert.equal(result.ds.data.items[1].fees.ads,30);
+  assert.equal(result.ds.data.adsSub,40);
+  assert.equal(model([result.ds]).F.afterOzon,model([api]).F.afterOzon);
+  assert.equal(model([result.ds]).F.tax,30);
+  const twice=vm.runInContext('monthAudit(input.api,input.excel)',ctx);
+  assert.equal(twice.ds.data.items[1].sold.soldQty,3);
+  vm.runInContext('monthAudits[compareAuditKey(input.excel.period)]=input.excel;S.datasets=[input.api];S.costs={1:{v:90}};S.settings.rates.tax=6;',ctx);
+  const m=vm.runInContext('buildModel("2026-01")',ctx);
+  assert.equal(m.monthAudits[0].verified,true);
+  assert.equal(m.totals.netQty,3);
+  assert.equal(m.totals.net,500);
+  assert.equal(vm.runInContext('monthAudit(input.api,{...input.excel,period:{from:"2026-01-01",to:"2026-01-30"}}).verified',ctx),undefined);
+  assert.equal(vm.runInContext('monthAudit(input.api,{...input.excel,data:{...input.excel.data,adsSub:41}}).verified',ctx),undefined);
+  assert.equal(vm.runInContext('monthAudit(input.api,{...input.excel,data:{...input.excel.data,byType:{other:499}}}).verified',ctx),undefined);
+  assert.equal(vm.runInContext('monthAudit(input.api,{...input.excel,data:{...input.excel.data,items:{1:{...input.excel.data.items[1],sold:{...input.excel.data.items[1].sold,soldAmt:399}}}}}).verified',ctx),undefined);
+});
+test('Excel: аналитика Premium и подписка Premium не относятся к рекламным расходам',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  ctx.input=[{name:'Тест',merges:[],rows:[['Период: 01.01.2026-31.01.2026'],
+    ['ID начисления','Дата начисления','Группа услуг','Тип начисления','SKU','Количество','Сумма итого, руб.'],
+    ['s','01.01.2026','Услуги маркетплейса и штрафы','Подписка Premium',null,0,-20],
+    ['t','01.01.2026','Озон Технологии','Аналитика Premium',null,0,-100],
+    ['p','01.01.2026','Продвижение и реклама','Оплата за клик',null,0,-30]
+  ]}];
+  const a=vm.runInContext("PARSERS.find(p=>p.type==='accruals').parse(input,{fileName:'fixture'})",ctx);
+  assert.equal(a.data.adsSub,120);
+  assert.equal(a.data.adsByCamp.p,30);
+  assert.equal(a.data.unassigned.other,0);
+});

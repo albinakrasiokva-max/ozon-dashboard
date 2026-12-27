@@ -863,7 +863,7 @@ const PARSERS = [ ...closingParsers,
         }
         const sku = isSku(g(r, 'sku'));
         if (cls === 'ads') {   // расходы на продвижение идут без SKU, с ID кампании в колонке «ID начисления»
-          if (/подписк/.test(type)) adsSub += -total;
+          if (/подписк|^аналитика premium$/.test(type)) adsSub += -total;
           else if (sku) { (items[sku] ||= newAccItem(sku)).fees.ads += -total; }
           else { const c = String(g(r, 'id') ?? '').trim(); if (c) adsByCamp[c] = (adsByCamp[c] || 0) - total; else adsOther += -total; }
           continue;
@@ -931,7 +931,7 @@ function classifyAccrual(group, type) {
   if (/^компенсации/.test(group)) return 'compensation';
   if (/^вознаграждение ozon/.test(group) || /(вознагражд|комисс)/.test(type)) return 'commission';
   if (/эквайр/.test(t)) return 'acquiring';
-  if (/(продвиж|реклам|трафарет|оплата за клик|оплата за заказ|подписка premium)/.test(t)) return 'ads';
+  if (/(продвиж|реклам|трафарет|оплата за клик|оплата за заказ|подписка premium|аналитика premium)/.test(t)) return 'ads';
   if (/(штраф|неустой|нарушен)/.test(type)) return 'penalties';
   if (/(хранен|размещен)/.test(type)) return 'storage';
   if (/(логист|доставк|магистрал|последн.*мил|обработк.*возврат|кросс-?док|перемещ|вывоз|упаков|сборк)/.test(type)) return 'logistics';
@@ -960,6 +960,62 @@ let compareAudits=LS.get('compareAudits',{});
 if(!compareAudits||typeof compareAudits!=='object'||Array.isArray(compareAudits))compareAudits={};
 const compareAuditKey=p=>p.from+'|'+p.to;
 const centsEqual=(a,b)=>typeof a==='number'&&typeof b==='number'&&isFinite(a)&&isFinite(b)&&Math.abs(a-b)<.01001;
+// Monthly accrual audit: Excel remains separate from automatic API data.
+let monthAudits=LS.get('monthAudits',{});
+if(!monthAudits||typeof monthAudits!=='object'||Array.isArray(monthAudits))monthAudits={};
+function monthAudit(api,excel){
+  const a=api.data, e=excel?.data;
+  const fail=reason=>({ds:api,reason});
+  if(!excel?.period||!sameComparePeriod(api.period,excel.period))return fail('Периоды не совпадают.');
+  if(!a?.items||!e?.items||!a.byType||!e.byType||!Array.isArray(a.buyouts))return fail('Нет полной детализации начислений или выкупов.');
+  if(e.buyouts?.length||e.income?.buyout||Object.keys(e.byType).some(k=>/→\s*(выкуп маркетплейсом|выкуп товаров|возврат выкупленных товаров)/i.test(k)))return fail('Отчёт содержит отдельные выкупы; требуется ручная сверка.');
+  const vals=o=>Object.values(o||{});
+  const total=o=>sum(vals(o));
+  const amounts=x=>sum(vals(x.items),it=>it.fees?.ads)+(x.adsOther||0)+total(x.adsByCamp)+(x.unassigned?.ads||0);
+  if(!centsEqual(total(a.byType),total(e.byType)))return fail('Суммы начислений без выкупов не совпадают.');
+  if(!centsEqual(amounts(a),amounts(e))||!centsEqual(a.adsSub||0,e.adsSub||0))return fail('Реклама или подписка не совпадает.');
+  if(!centsEqual(a.income?.compensation||0,e.income?.compensation||0))return fail('Общие компенсации не совпадают.');
+  const buy={};let unknownBuy=0;
+  for(const b of a.buyouts){
+    if(!Number.isFinite(b.amount)||!Number.isSafeInteger(b.qty)||b.qty<0)return fail('Некорректная детализация выкупов.');
+    if(!(Number(b.sku)>0)){unknownBuy+=b.amount;continue;}
+    const q=buy[b.sku]||={qty:0,amount:0};q.qty+=b.qty;q.amount+=b.amount;
+  }
+  if(!centsEqual(unknownBuy,a.income?.buyout||0))return fail('Общие выкупы не совпадают.');
+  const copy=JSON.parse(JSON.stringify(api));
+  const rows=[];
+  for(const sku of new Set([...Object.keys(a.items),...Object.keys(e.items),...Object.keys(buy)])){
+    const old=a.items[sku]||newAccItem(+sku), fresh=e.items[sku]||newAccItem(+sku);
+    const b=buy[sku]||{qty:0,amount:0}, x=old.sold, y=fresh.sold;
+    const net=s=>s.soldAmt-s.retAmt, points=s=>s.soldLoyal-s.retLoyal;
+    if(!centsEqual(old.buyout||0,b.amount)||!centsEqual(old.comp||0,fresh.comp||0))return fail('Выкупы или компенсации не совпадают: SKU '+sku);
+    if(![x,y].every(s=>s&&Object.values(s).every(Number.isFinite))||![y.soldQty,y.retQty].every(q=>Number.isSafeInteger(q)&&q>=0))return fail('Некорректные данные продажи: SKU '+sku);
+    if(!centsEqual(net(x)+points(x)-b.amount,net(y)+points(y)))return fail('Цена продавца с корректировками не совпадает: SKU '+sku);
+    const target=copy.data.items[sku]||=newAccItem(+sku);
+    // Only replace sales/returns fields. API fees, already allocated ads,
+    // compensation and buyouts remain intact; the net of revenue + points is invariant.
+    target.sold={...y,soldQty:y.soldQty+b.qty,soldAmt:Math.round((y.soldAmt+b.amount)*100)/100};
+    rows.push({sku,rawQty:x.soldQty-x.retQty,qty:target.sold.soldQty-target.sold.retQty,
+      rawIncome:net(x),income:net(target.sold),adjustment:points(x)-points(y),buyout:b.amount});
+  }
+  const sellerTotal=o=>sum(vals(o.items),it=>it.sold.soldAmt-it.sold.retAmt+it.sold.soldLoyal-it.sold.retLoyal);
+  if(!centsEqual(sellerTotal(a),sellerTotal(copy.data)))return fail('Итог цены продавца не совпадает после сверки.');
+  copy.data.hasSales=vals(copy.data.items).some(it=>it.sold.soldQty>0);
+  return {ds:copy,rows,verified:true};
+}
+async function loadMonthAudit(file){
+  try{
+    const ds=await parseFile(file);
+    if(ds.type!=='accruals')throw new UserError('Нужен отчёт по начислениям, а не аналитика продвижения.');
+    if(ds.period.from!==monthStart(ds.period.from.slice(0,7))||ds.period.to.slice(0,7)!==ds.period.from.slice(0,7))throw new UserError('Выберите начисления с первого числа месяца до даты последнего обновления API.');
+    const api=S.datasets.find(d=>d.source==='api'&&d.type==='accruals'&&sameComparePeriod(d.period,ds.period));
+    if(!api)throw new UserError('Нет начислений API за точно такой же период. Обновите отчёты или выберите совпадающие даты.');
+    const check=monthAudit(api,ds);
+    if(!check.verified)throw new UserError(check.reason);
+    monthAudits[compareAuditKey(ds.period)]=ds;LS.set('monthAudits',monthAudits);
+    recomputeAll();toast('Начисления сверены с Excel. Выкупы и расходы API сохранены.','ok');
+  }catch(e){toast(e.message,'err');}
+}
 function compareFinanceCheck(api,excel){
   if(!api?.period||!excel?.period||!sameComparePeriod(api.period,excel.period))return 'Периоды не совпадают';
   if(!centsEqual(api.total,excel.total))return 'Итог начислений не совпадает';
@@ -1335,14 +1391,34 @@ function buildModel(pk) {
   const M = { pk, skus: [], byId: {}, notes: [] };
   const real = datasetsFor('realization', pk), ads = datasetsFor('ads', pk), sources = datasetsFor('accruals', pk);
   const docs=S.datasets.filter(d=>closingTypes.includes(d.type));
-  M.closing=[];
-  const acc=sources.map(d=>{
+  M.closing=[]; M.monthAudits=[];
+  const auditedSources=sources.map(d=>{
+    if(d.source!=='api'||!d.period)return d;
+    const candidate=monthAudits[compareAuditKey(d.period)];
+    if(!candidate){M.monthAudits.push({period:d.period,reason:'Нет Excel за тот же период; данные API предварительные.'});return d;}
+    const result=monthAudit(d,candidate);
+    M.monthAudits.push({period:d.period,reason:result.reason,verified:result.verified,rows:result.rows,fileName:candidate.fileName});
+    if(!result.verified){M.notes.push('Сверка начислений: '+result.reason);return d;}
+    M.notes.push('Доход и количество сверены с Excel за '+isoToRu(d.period.from)+'–'+isoToRu(d.period.to)+'. Расходы и выкупы из API сохранены.');
+    return result.ds;
+  });
+  const acc=auditedSources.map(d=>{
     if(!docs.some(doc=>overlaps(doc.period,d.period)) && !d.data.datedSales && !Object.keys(d.data.byType||{}).some(n=>/вывоз/i.test(n))) return d;
-    if(sources.some(other=>other!==d && overlaps(other.period,d.period))) {
+    if(auditedSources.some(other=>other!==d && overlaps(other.period,d.period))) {
       M.notes.push('Периоды начислений пересекаются. Сверка документов отключена.');return d;
     }
-    const result=closeMonth(d,docs);M.closing.push(result.panel);
-    M.notes.push(...result.panel.notes);return result.ds;
+    const raw=sources.find(x=>x.id===d.id&&x.period&&sameComparePeriod(x.period,d.period))||d;
+    const result=closeMonth(raw,docs);M.closing.push(result.panel);
+    M.notes.push(...result.panel.notes);
+    if(d!==raw){
+      const audited=JSON.parse(JSON.stringify(result.ds));
+      for(const [sku,it] of Object.entries(d.data.items)){
+        (audited.data.items[sku]||=newAccItem(+sku)).sold={...it.sold};
+      }
+      audited.data.hasSales=d.data.hasSales;
+      return audited;
+    }
+    return result.ds;
   });
   const stockDs = latestOf('stock'), pricesDs = latestOf('prices');
   M.have = { real: real.length > 0, ads: ads.length > 0, acc: acc.length > 0, stock: !!stockDs, prices: !!pricesDs, any: S.datasets.length > 0 };
@@ -1985,6 +2061,16 @@ function closingPanel(M) {
   return cards+`<div class="panel"><h2>Документы для сверки</h2>${missing?'<p class="warn">Есть документы без соответствующего месячного отчёта по начислениям.</p>':''}<p class="small muted">Загрузите XLSX за один месяц — начисления, взаиморасчёты, обе половины детализации выкупов и отчёт о компенсациях. УПД в PDF служат для ручной проверки. Выкупы по ним повторно не начисляются.</p><button class="btn" id="closingUpload">Загрузить отчёты</button></div>`;
 }
 
+function monthlyAuditPanel(M){
+  if(!M.monthAudits?.length)return '';
+  const rows=M.monthAudits.map(a=>{
+    const key=compareAuditKey(a.period), r=a.rows||[], label=isoToRu(a.period.from)+'–'+isoToRu(a.period.to);
+    return `<div style="margin-top:10px"><b>${esc(label)}</b> — ${a.verified?'<span class="pos">Сверено с Excel</span>':'<span class="warn">'+esc(a.reason||'Не сверено')+'</span>'}
+      ${a.verified?`<p class="small muted">${esc(a.fileName||'Excel')} · до/после сверки: доход по SKU (без общих компенсаций) ${rub(sum(r,x=>x.rawIncome),2)} → ${rub(sum(r,x=>x.income),2)}, реализовано ${sum(r,x=>x.rawQty)} → ${sum(r,x=>x.qty)} шт.; изменение учёта корректировок ${rub(sum(r,x=>x.adjustment),2)}. Выкупы по SKU сохранены: ${rub(sum(r,x=>x.buyout),2)}.</p><details><summary>Доход и количество по SKU</summary><div class="tbl"><table><thead><tr><th>SKU</th><th>Доход API</th><th>Доход после сверки</th><th>Шт. API</th><th>Шт. после сверки</th></tr></thead><tbody>${r.map(x=>`<tr><td>${esc(x.sku)}</td><td class="num">${rub(x.rawIncome,2)}</td><td class="num">${rub(x.income,2)}</td><td class="num">${num(x.rawQty)}</td><td class="num">${num(x.qty)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+      ${monthAudits[key]?'<button class="btn small" data-month-audit-clear="'+esc(key)+'">Отменить сверку</button>':''}</div>`;
+  }).join('');
+  return `<div class="panel"><div class="panel-head"><h2>Сверка начислений API и Excel</h2><p>При точном совпадении периода, сумм начислений, рекламы, подписки и цены продавца по SKU используем доход и количество из Excel. Расходы и выкупы остаются из API; неразнесённые расходы пересчитываются пропорционально уточнённой выручке. Резерв на налог — управленческая оценка, не налоговая декларация. При обновлении периода сверка не переносится автоматически.</p></div><button class="btn" id="monthAuditChoose">Загрузить Excel для сверки</button><input type="file" id="monthAuditInput" accept=".xlsx,.xls" hidden>${rows}<p class="small muted">Сверка хранится только в этом браузере, не изменяет API, закрывающие документы или данные сервера.</p></div>`;
+}
 function renderFinance() {
   const M = S.model, el = $('#tab-finance'), set = S.settings;
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
@@ -2053,7 +2139,7 @@ function renderFinance() {
   }
   const due = (y, q) => q < 4 ? `до 28 ${['апреля', 'июля', 'октября'][q - 1]} ${y}` : `до 28 апреля ${y + 1}, по итогам года`;
   const yearNotes = Object.entries(years).map(([y, Y]) => `${y}: доходы ${rub(Y.inc)}, налог ${rub(Y.taxCum)}, вычтено взносов ${rub(Y.fix + Y.one)}, к уплате <b>${rub(Y.pay)}</b>.${TC.onePct ? ` Взнос 1% за ${y} год — ${rub(Y.onePct)}${Y.onePct > 0 ? `, заплатить до 1 июля ${+y + 1}` : ' (доходы пока не больше 300 000 ₽)'}.` : ''}`);
-  const taxes = `<div class="panel"><div class="panel-head"><h2>Налоги</h2><p>УСН «Доходы», ИП. Ozon налог не удерживает — его платите вы. Налог уменьшается на страховые взносы; авансы — по итогам каждого квартала.</p></div>
+  const taxes = `<div class="panel"><div class="panel-head"><h2>Налоги · оценка</h2><p>Расчёт по данным управленческого учёта, сверяйте с бухгалтерией. УСН «Доходы», ИП. Ozon налог не удерживает — его платите вы. Налог уменьшается на страховые взносы; авансы — по итогам каждого квартала.</p></div>
     ${!M.taxSet ? stub('Задайте ставку налога во вкладке <button class="linkbtn" data-goto-tab="data">«Данные и настройки»</button> (например, 6% для УСН «Доходы»).') : `
     <div class="form-row" style="margin-bottom:14px">
       <label>Фиксированные взносы за год, ₽<input type="number" min="0" step="1" id="taxFixed" value="${TC.fixed ?? ''}"></label>
@@ -2114,7 +2200,7 @@ function renderFinance() {
       <button class="btn small" id="ocAdd" style="margin-top:10px">Добавить расход</button></div></div>
     <p class="small muted" style="margin-top:12px">Ozon перечисляет деньги с задержкой, а закупка нужна заранее — держите запас. Из-за округления до кратного ${num(set.minLot)} шт товара часто хватает дольше, чем на ${set.supplyDays} дн., поэтому по таким товарам следующая закупка понадобится реже (см. «Запаса хватит, дн.»).</p></div>`;
 
-  el.innerHTML = `<div class="stack">${moneyPanel}${closingPanel(M)}${byMonth}${budget}${buy}${taxes}</div>`;
+  el.innerHTML = `<div class="stack">${moneyPanel}${monthlyAuditPanel(M)}${closingPanel(M)}${byMonth}${budget}${buy}${taxes}</div>`;
 }
 
 /* =====================================================================
@@ -2906,6 +2992,8 @@ function setCost(sku, raw) {
 document.addEventListener('click', e => {
   if(e.target.id==='closingUpload') return document.getElementById('fileInput').click();
   const t = e.target;
+  if(t.id==='monthAuditChoose')return document.getElementById('monthAuditInput').click();
+  const mc=t.closest('[data-month-audit-clear]');if(mc){delete monthAudits[mc.dataset.monthAuditClear];LS.set('monthAudits',monthAudits);return recomputeAll();}
   if(t.closest('[data-compare-print]')) return window.print();
   const cm=t.closest('[data-compare-mode]'); if(cm){compareMode=cm.dataset.compareMode;LS.set('compareMode',compareMode);return renderCompare();}
   const auditClear=t.closest('[data-compare-audit-clear]');if(auditClear){
@@ -2951,6 +3039,7 @@ document.addEventListener('keydown', e => {
 });
 document.addEventListener('change', e => {
   const t = e.target;
+  if(t.id==='monthAuditInput'){const file=t.files[0];if(file)loadMonthAudit(file);return;}
   if (t.dataset.compareKey !== undefined) {compareKeys[+t.dataset.compareKey]=t.value;LS.set('compareKeys',compareKeys);return renderCompare();}
   if (t.dataset.compareShowAll !== undefined) { compareShowAll=t.checked; return renderCompare(); }
   if(t.dataset.compareAuditInput!==undefined){
