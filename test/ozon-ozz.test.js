@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {normalizeOzz,periodOzz,allocateOzzAccruals,allocateOzzComparison,syncOzz,ozzRanges,fetchOzz} from '../lib/ozonOzz.js';
+import {normalizeOzz,periodOzz,allocateOzzAccruals,allocateOzzComparison,allocateVerifiedAccruals,allocateVerifiedComparison,allocateCpcAccruals,allocateCpcComparison,syncOzz,ozzRanges,fetchOzz} from '../lib/ozonOzz.js';
 import {accrualsDataset,comparisonFinance} from '../lib/ozonReports.js';
 import {windowCalc} from '../lib/ozonDigest.js';
 
@@ -92,4 +92,32 @@ test('отсутствие дневной строки без заказов н�
   const v=periodOzz(cache(orders,pr),p);
   assert.equal(v.verified,true);assert.equal(v.daily.daysReturned,1);assert.equal(v.daily.daysRequested,5);
   assert.equal(v.total,41.85);
+});
+
+test('CPC: точная сверка смешанных расходов, общий итог не изменяется',()=>{
+  const cpc=[{type:'NON_ITEM',operation_type_name:'Оплата за клик',amount:-34.51,items:[]}];
+  const campaigns=[...legacy,{tool:'Оплата за клик',paymentType:'CPC',sku:Number(sku1),spend:20.12},{tool:'Оплата за клик',paymentType:'PAYMENT_TYPE_CPC',sku:Number(sku2),spend:14.39}];
+  const ads={source:'api',period:p,campaigns}, monthly={source:'api',period:p,data:{campaigns:campaigns.map(c=>({...c,paymentType:c.paymentType||'CPO'}))}};
+  const f=comparisonFinance([...ops,...cpc],p),g=allocateVerifiedComparison(f,summary(),ads);
+  assert.equal(g.cpcAllocated,34.51);assert.equal(g.ozzAllocated,41.85);
+  assert.equal(g.spend,f.spend);assert.equal(g.total,f.total);assert.deepEqual(g.campaigns,[]);
+  assert.equal(g.items[sku1].ads,41.12);assert.equal(g.items[sku1].total,958.88);
+  assert.equal(allocateVerifiedComparison(g,summary(),ads),g);
+  const a=accrualsDataset([...ops,...cpc],p),b=allocateVerifiedAccruals(a,summary(),monthly);
+  assert.equal(b.data.cpcAllocated,34.51);assert.equal(b.data.ozzAllocated,41.85);assert.equal(b.data.adsOther,0);
+  assert.equal(b.data.items[sku2].fees.ads,27.99);assert.equal(allocateVerifiedAccruals(b,summary(),monthly),b);
+  const before=comparisonFinance([...ops.slice(1),...cpc],p);
+  assert.equal(allocateCpcComparison(before,{...ads,campaigns:campaigns.slice(1)}).cpcAllocated,34.51);
+});
+test('CPC: не распределять при несовпадении периодов, сумм, SKU или типа оплаты',()=>{
+  const cpc=[{type:'NON_ITEM',operation_type_name:'Оплата за клик',amount:-34.51,items:[]}];
+  const f=comparisonFinance([...ops.slice(1),...cpc],p);
+  const campaigns=[{tool:'Оплата за клик',paymentType:'CPC',sku:Number(sku1),spend:34.51}];
+  const ads={source:'api',period:p,campaigns};
+  for(const row of [{sku:0},{spend:34.5},{paymentType:'OTHER'},{spend:-34.51}])assert.equal(allocateCpcComparison(f,{...ads,campaigns:[{...campaigns[0],...row}]}),f);
+  assert.equal(allocateCpcComparison(f,{...ads,period:{...p,to:p.from}}),f);
+  const a=accrualsDataset([...ops.slice(1),...cpc],p);
+  assert.equal(allocateCpcAccruals(a,{...ads,data:{campaigns:[{...campaigns[0],paymentType:''}]}}),a);
+  const assigned=comparisonFinance([...ops.slice(1),...cpc,{type:'ITEM',operation_type_name:'Оплата за клик',amount:-2,items:[{sku:sku1}]}],p);
+  assert.equal(allocateCpcComparison(assigned,ads),assigned);
 });
