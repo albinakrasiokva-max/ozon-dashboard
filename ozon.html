@@ -983,7 +983,7 @@ function compareApiSets(windows,keys,audits={}){
     const w=windows.find(x=>x.key===key);
     if(!w||!w.finance||!w.funnel||!w.ads)return {};
     const raw=w.finance, candidate=raw.period&&audits[compareAuditKey(raw.period)];
-    let finance=w.ozzFinance||compareReclassify(raw,w.ads);
+    let finance=compareReclassify(w.ozzFinance||raw,w.ads);
     if(candidate){
       const error=compareFinanceCheck(raw,candidate.data);
       if(!error)finance={...candidate.data,source:'verifiedExcel',auditNet:raw.net};
@@ -1143,7 +1143,7 @@ function compareWindow(set, costOf, taxRate) {
     skuAds[sku]=compareAdBreakdown(adv.campaigns.filter(c=>+c.sku===sku));
   }
   const adStats={clicks:sum(adv.campaigns,c=>c.clicks),impr:sum(adv.campaigns,c=>c.impr),orders:sum(adv.campaigns,c=>c.orders),sales:sum(adv.campaigns,c=>c.sales)};
-  return {ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
+  return {ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,cpcAllocated:a.cpcAllocated,source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
 }
 
 </script>
@@ -1218,7 +1218,7 @@ function mergeInto(base, ds) {
   } else {
     base.data.items = { ...(base.data.items || {}), ...(ds.data.items || {}) };
     if (ds.data.unassigned) base.data.unassigned = ds.data.unassigned;
-    if (ds.type === 'accruals') for (const k of ['adsOther', 'adsSub', 'adsByCamp', 'income', 'hasSales', 'byType', 'datedSales', 'ozzAllocated']) if (k in ds.data) base.data[k] = ds.data[k];
+    if (ds.type === 'accruals') for (const k of ['adsOther', 'adsSub', 'adsByCamp', 'income', 'hasSales', 'byType', 'datedSales', 'ozzAllocated', 'cpcAllocated']) if (k in ds.data) base.data[k] = ds.data[k];
   }
   base.data.cost = { ...(base.data.cost || {}), ...(ds.data.cost || {}) };
   if (ds.data.byArticle) base.data.byArticle = { ...(base.data.byArticle || {}), ...ds.data.byArticle };
@@ -1385,6 +1385,7 @@ function buildModel(pk) {
       } else M.adsFromAcc += spend || 0;
     }
     M.adsFromAcc += d.data.adsOther || 0;
+    if(d.data.cpcAllocated>0)M.notes.push('Оплата за клик: '+rub(d.data.cpcAllocated,2)+' отнесено к SKU после сверки начислений и кампаний.');
     if(d.data.ozzAllocated>0)M.notes.push('ОЗЗ «Все товары»: '+rub(d.data.ozzAllocated,2)+' отнесено к SKU после сверки API; сумма рекламы магазина не увеличена.');
   }
   M.sharedAds += M.adsFromAcc + accUnassigned.ads;
@@ -2692,6 +2693,7 @@ function renderCompare() {
     let notes=[];
     if(compareMode==='api')notes.push('Предварительные начисления API: отдельные выкупы маркетплейсом не включены, даты исходных заказов и часть воронки недоступны. Комиссии и расходы рассчитаны по операциям; итог не заменяет сверку с закрывающими документами. Performance может не отражать весь расход ОЗЗ.');
     if(compareMode==='api'&&[a,b].some(x=>x.source!=='verifiedExcel'))notes.push('Без сверки Excel доход, количество продаж/возвратов и налоговый резерв предварительные: API и отчёт по начислениям могут по-разному классифицировать скидки и корректировки.');
+    if([a,b].some(x=>x.cpcAllocated>0))notes.push('Оплата за клик: сверенные расходы перенесены из общего расхода в SKU, итог по магазину не изменился.');
     if([a,b].some(x=>x.ozzAllocated>0))notes.push('ОЗЗ «Все товары»: сверенные расходы перенесены из общего расхода в SKU, итог по магазину не изменился.');
     if([a,b].some(x=>x.ozz&&x.ozz.total>0&&!x.ozz.verified))notes.push('Два отчёта ОЗЗ не сошлись или данные неполные — распределение не выполнено.');
     if([a,b].some(x=>x.ozz?.verified&&x.ozz.total>0&&!x.ozzAllocated))notes.push('Суммы двух отчётов ОЗЗ совпали, но отдельная финансовая сумма ещё не подтверждена: расходы остаются общими.');
@@ -2711,6 +2713,7 @@ function renderCompare() {
       line('Доход после возвратов',a.net,b.net),line('Реклама: оплата за клик',a.cpc,b.cpc),line('Реклама: оплата за заказ',a.cpo,b.cpo),
       line('Прочая / неуточнённая реклама',a.otherAds,b.otherAds),line('Вся реклама по начислениям',a.spend,b.spend),line('Расход в аналитике продвижения',a.reportSpend,b.reportSpend),
       line('Расхождение статистики и начислений',a.reportSpend-a.spend,b.reportSpend-b.spend),line('Расход без однозначного SKU',a.shared,b.shared),
+      line('Оплата за клик: сверено и отнесено к SKU',a.cpcAllocated,b.cpcAllocated),
       line('Итого начислено Ozon',a.total,b.total),line('Известная себестоимость',a.cost,b.cost),line('Налоговый резерв',a.tax,b.tax),
       line(a.missing.length||b.missing.length||[a,b].some(x=>x.source==='api')?'Частичная расчётная прибыль':'Расчётная прибыль',a.profit,b.profit),
       line('Реализовано единиц',a.sold,b.sold,num),line('Возвраты, единиц',a.returned,b.returned,num),
@@ -2758,7 +2761,7 @@ function renderCompare() {
     const archived=new Set((S.settings.archived||[]).map(String));
     const active=id=>!archived.has(id) && [a,b].some(w=>w.rows[id] && (w.rows[id].sold||w.rows[id].returned||w.rows[id].total||w.rows[id].ads) || w.funnelRows[id] && (w.funnelRows[id].impressions||w.funnelRows[id].orders) || w.skuAds[id]&&Object.values(w.skuAds[id]).some(m=>m.spend||m.orders||m.clicks)||w.ozz?.items?.[id]?.spend);
     const ids=allIds.filter(id=>compareShowAll||active(id)).sort((x,y)=>Number(archived.has(x))-Number(archived.has(y)) || (b.funnelRows[y]?.orders||0)-(b.funnelRows[x]?.orders||0));
-    html+=`<div class="panel"><div class="panel-head"><h2>Сравнение по SKU</h2><p>Прибыль после только однозначно распределённой рекламы не является полной прибылью товара, если есть общий расход. ОЗЗ «Все товары» без SKU не распределяем. Порог CPC и ДРР — историческая оценка без запаса прибыли и без общей рекламы. Прочерк — показатель отсутствует или не определён. Для конверсии «Карточка → корзина» в ранее загруженном Excel может потребоваться повторная загрузка воронки.</p></div>
+    html+=`<div class="panel"><div class="panel-head"><h2>Сравнение по SKU</h2><p>Прибыль после только однозначно распределённой рекламы не является полной прибылью товара, если есть общий расход. Расходы без подтверждённой привязки к SKU остаются общими. Порог CPC и ДРР — историческая оценка без запаса прибыли и без общей рекламы. Прочерк — показатель отсутствует или не определён. Для конверсии «Карточка → корзина» в ранее загруженном Excel может потребоваться повторная загрузка воронки.</p></div>
       <p class="small muted">Расход без однозначного SKU: до ${rub(a.shared,2)}, после ${rub(b.shared,2)}. Он уже вычтен из прибыли магазина; не вычитается повторно из SKU.</p>
       <label class="small cmp-screen-only"><input type="checkbox" data-compare-show-all ${compareShowAll?'checked':''}> Показать архив и товары без активности (${allIds.length-allIds.filter(active).length})</label>
       <p class="small muted">Финансовый результат магазина включает все SKU независимо от фильтра.</p></div>`;
