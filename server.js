@@ -18,6 +18,7 @@ import { applyPlan } from './lib/planSync.js';
 import { runDecisions, maybeDailyRun, refreshStatuses, act, isRunning } from './lib/decisions.js';
 import { authEnabled, publicAccess, checkStartup, isAuthed, checkPassword, tooManyFails, clientIp, makeSession, sessionCookie, clearCookie, sameOrigin, loginPage } from './lib/auth.js';
 import { stopTelegram } from './lib/telegram.js';
+import { buildOzonMonitor, recordOzonMonitor } from './lib/ozonMonitor.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 loadEnv(path.join(ROOT, '.env'));
@@ -63,6 +64,10 @@ function dashboard() {
 }
 
 // Отчёты для ozon.html: только из подключённых источников
+function monitorReports(db,on) {
+  try { return {current:buildOzonMonitor(db,on),history:db.state?.ozonMonitorV1||[]}; }
+  catch(e) { console.error('[monitor]',e.message); return {current:null,history:[],error:'Мониторинг временно недоступен'}; }
+}
 function ozonReports() {
   const db = getDb(), on = enabledKeys();
   const part = key => {
@@ -88,7 +93,7 @@ function ozonReports() {
     return {...w,ads:a?.ads||null,adsAt:a?.at||null,ozz:detail,ozzFinance:finance===w.finance?null:finance};
   }) : [];
   return {
-    comparison, windows, campaigns, config: db.store.ozonConfig || null,
+    comparison, windows, campaigns, config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
     seller: { on: seller.on, at: seller.at, error: seller.error },
     perf: { on: perf.on, at: perf.at, error: perf.error, ozzError: Object.values(ozz||{}).findLast(x=>x.error)?.error||null },
     // Реклама из начислений нужна, только если за этот месяц нет данных Ozon Performance
@@ -343,6 +348,11 @@ server.listen(PORT, HOST, () => {
     syncAll().catch(() => {}).finally(daily);
   } else daily();
   setInterval(daily, 60000).unref();
+  // Только OZON_ONLY: хранение одного обновляемого среза в сутки, без дополнительных API вызовов.
+  if(process.env.OZON_ONLY==='1'){
+    const monitor=()=>{if(isSyncing())return;try{if(recordOzonMonitor(getDb(),enabledKeys()))saveDb();}catch(e){console.error('[monitor]',e.message);}};
+    monitor();setInterval(monitor,60000).unref();
+  }
   applyPlan();   // задачи «Плана магазина» из OZON_PLAN, если план обновился
   setInterval(() => maybeSendDigests().catch(e => console.error('[telegram]', e.message)), 60000).unref();
   startTelegram();
