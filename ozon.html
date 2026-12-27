@@ -2109,6 +2109,112 @@ function premiumPositionCompare(history,b,a,names){
   const x=latest(b),y=latest(a);
   return [...new Set([...x.keys(),...y.keys()])].map(sku=>({sku,name:names.get(sku)||sku,b:x.get(sku),a:y.get(sku),diff:x.has(sku)&&y.has(sku)?y.get(sku).position-x.get(sku).position:null}));
 }
+const PREMIUM_FUNNEL_COUNTS=[['impressions','Показы всего'],['search','Показы в поиске и каталоге'],['visits','Посещения карточек'],['carts','Добавления из карточки в корзину'],['orders','Заказано товаров, шт.'],['buyouts','Выкуплено, шт.']];
+const PREMIUM_FUNNEL_METRICS=[...PREMIUM_FUNNEL_COUNTS.map(([key,label])=>({key,label,rate:false})),{key:'searchRate',label:'Конверсия из поиска в карточку',rate:true},{key:'cartRate',label:'Конверсия из карточки в корзину',rate:true},{key:'orderRate',label:'Конверсия из корзины в заказ',rate:true},{key:'buyoutRate',label:'Конверсия из заказа в выкуп',rate:true}];
+function premiumFunnelDays(from,to){
+  const parse=s=>{
+    if(typeof s!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(s))return NaN;
+    const n=Date.parse(s+'T00:00:00Z');
+    return Number.isFinite(n)&&new Date(n).toISOString().slice(0,10)===s?n:NaN;
+  };
+  const a=parse(from),b=parse(to);
+  return Number.isFinite(a)&&Number.isFinite(b)&&b>=a?(b-a)/864e5+1:null;
+}
+function premiumFunnelValidate(r){
+  if(!r||!premiumFunnelDays(r.from,r.to)||!['before','after'].includes(r.status))return false;
+  return PREMIUM_FUNNEL_COUNTS.every(([k])=>r[k]===null||Number.isSafeInteger(r[k])&&r[k]>=0)&&PREMIUM_FUNNEL_COUNTS.some(([k])=>r[k]!==null);
+}
+function premiumFunnelMetrics(r){
+  const ratio=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&b>0?a/b*100:null;
+  return {...r,searchRate:ratio(r.visits,r.search),cartRate:ratio(r.carts,r.visits),orderRate:ratio(r.orders,r.carts),buyoutRate:ratio(r.buyouts,r.orders)};
+}
+function premiumFunnelKey(r){return r.status+'|'+r.from+'|'+r.to;}
+function premiumFunnelComparison(b,a){
+  if(!b||!a)return {error:'Выберите сохранённые наблюдения до и после отключения.'};
+  if(b.status!=='before'||a.status!=='after'||b.to>=a.from)return {error:'Период после должен начинаться позже окончания периода до; статус подписки должен быть известен на протяжении каждого периода.'};
+  const days=premiumFunnelDays(b.from,b.to);
+  if(!days||days!==premiumFunnelDays(a.from,a.to))return {error:'Сравнивайте равные по длительности периоды (например, 7 и 7 или 28 и 28 дней).'};
+  const x=premiumFunnelMetrics(b),y=premiumFunnelMetrics(a);
+  return {days,rows:PREMIUM_FUNNEL_METRICS.map(m=>{
+    const before=x[m.key],after=y[m.key],valid=Number.isFinite(before)&&Number.isFinite(after);
+    return {...m,before,after,delta:valid?(m.rate?after-before:before>0?(after-before)/before*100:null):null};
+  })};
+}
+function premiumFunnelPanel(){
+  return `<div class="divider"></div><h3>Воронка продаж — контроль Premium</h3>
+  <p class="small muted">Самостоятельные даты из Ozon, независимо от финансового месяца. Укажите статус подписки на протяжении всего периода. Данные и история сохраняются только в этом браузере. Пустое поле не равно нулю. Четыре конверсии рассчитываются из введённых количеств и могут отличаться от округления Ozon.</p>
+  <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
+    <label>Начало периода воронки<br><input type="date" id="pfFrom"></label>
+    <label>Конец периода воронки<br><input type="date" id="pfTo"></label>
+    <label>Статус Premium<br><select id="pfStatus"><option value="before">Включён весь период</option><option value="after">Отключён весь период</option></select></label>
+  </div>
+  <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">${PREMIUM_FUNNEL_COUNTS.map(([k,label])=>`<label>${label}<br><input data-pf-count="${k}" type="number" min="0" step="1"></label>`).join('')}</div>
+  <div class="filters"><label style="flex:1">Быстрый ввод: шесть чисел или даты, статус before/after и шесть чисел (через точку с запятой)<br><input id="pfBulk" type="text" placeholder="Начало; конец; before; показы; поиск; посещения; корзина; заказано; выкуплено" style="width:100%"></label><button class="btn" type="button" id="pfApply">Подставить числа</button></div>
+  <div id="pfPreview"></div><button class="btn" type="button" id="pfSave">Сохранить наблюдение</button>
+  <h3>История наблюдений</h3><div id="pfHistory"></div>
+  <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px"><label>До отключения (воронка)<br><select id="pfBefore"></select></label><label>После отключения (воронка)<br><select id="pfAfter"></select></label></div>
+  <div id="pfCompare"></div><p class="small muted">Сравнение показывает динамику, а не причинный эффект подписки. Учитывайте изменения рекламы, сезона, цен, остатков и задержку выкупов. Проценты конверсии сравниваются в процентных пунктах, количества — в относительных процентах.</p>`;
+}
+function bindPremiumFunnel(panel){
+  const $p=id=>panel.querySelector('#'+id),counts=[...panel.querySelectorAll('[data-pf-count]')];
+  if(!$p('pfSave'))return;
+  const stored=LS.get('premiumFunnelV1',{});
+  let history=Array.isArray(stored?.history)?stored.history.filter(premiumFunnelValidate):[];
+  const from=$p('pfFrom'),to=$p('pfTo'),status=$p('pfStatus'),before=$p('pfBefore'),after=$p('pfAfter');
+  let bKey=stored?.before||'',aKey=stored?.after||'';
+  const num=x=>Number.isFinite(x)?x.toLocaleString('ru-RU',{maximumFractionDigits:2}):'—';
+  const fmt=(x,rate)=>Number.isFinite(x)?num(x)+(rate?'%':''):'—';
+  const signed=(x,suffix)=>Number.isFinite(x)?(x>0?'+':'')+num(x)+suffix:'—';
+  const data=()=>({from:from.value,to:to.value,status:status.value,...Object.fromEntries(counts.map(e=>[e.dataset.pfCount,e.value.trim()===''?null:Number(e.value)]))});
+  const label=r=>r.from+' – '+r.to+' ('+premiumFunnelDays(r.from,r.to)+' дн.)';
+  const persist=()=>LS.set('premiumFunnelV1',{history,before:bKey,after:aKey});
+  function preview(){
+    const r=data(),m=premiumFunnelMetrics(r),d=premiumFunnelDays(r.from,r.to);
+    $p('pfPreview').innerHTML=`<p class="small muted">${d?d+' дн.':'Укажите даты.'} · Поиск → карточка: ${fmt(m.searchRate,true)} · Карточка → корзина: ${fmt(m.cartRate,true)} · Корзина → заказ: ${fmt(m.orderRate,true)} · Заказ → выкуп: ${fmt(m.buyoutRate,true)}</p>`;
+  }
+  function renderComparison(){
+    const r=premiumFunnelComparison(history.find(x=>premiumFunnelKey(x)===bKey),history.find(x=>premiumFunnelKey(x)===aKey));
+    $p('pfCompare').innerHTML=r.error?`<p class="small muted">${esc(r.error)}</p>`:`<p class="small muted">Сравнение за ${r.days} дн.</p><div class="tbl"><table><thead><tr><th>Показатель</th><th>До</th><th>После</th><th>Динамика</th></tr></thead><tbody>${r.rows.map(m=>`<tr><td>${esc(m.label)}</td><td class="num">${fmt(m.before,m.rate)}</td><td class="num">${fmt(m.after,m.rate)}</td><td class="num">${signed(m.delta,m.rate?' п.п.':'%')}</td></tr>`).join('')}</tbody></table></div>`;
+  }
+  function renderHistory(){
+    history.sort((a,b)=>b.to.localeCompare(a.to)||b.from.localeCompare(a.from));
+    for(const [sel,k,key] of [[before,'before',bKey],[after,'after',aKey]]){
+      sel.innerHTML='<option value="">Выберите период</option>'+history.filter(r=>r.status===k).map(r=>`<option value="${esc(premiumFunnelKey(r))}">${esc(label(r))}</option>`).join('');
+      sel.value=key;
+    }
+    $p('pfHistory').innerHTML=history.length?`<div class="tbl"><table><thead><tr><th>Период</th><th>Premium</th>${PREMIUM_FUNNEL_METRICS.map(m=>`<th>${esc(m.label)}</th>`).join('')}<th></th></tr></thead><tbody>${history.map(r=>{const m=premiumFunnelMetrics(r);return `<tr><td>${esc(label(r))}</td><td>${r.status==='before'?'Включён':'Отключён'}</td>${PREMIUM_FUNNEL_METRICS.map(f=>`<td class="num">${fmt(m[f.key],f.rate)}</td>`).join('')}<td><button class="btn" type="button" data-pf-edit="${esc(premiumFunnelKey(r))}">Открыть</button></td></tr>`;}).join('')}</tbody></table></div>`:'<p class="muted">Наблюдений пока нет.</p>';
+    for(const e of panel.querySelectorAll('[data-pf-edit]'))e.addEventListener('click',()=>{
+      const r=history.find(x=>premiumFunnelKey(x)===e.dataset.pfEdit);if(!r)return;
+      from.value=r.from;to.value=r.to;status.value=r.status;for(const f of counts)f.value=r[f.dataset.pfCount]??'';preview();
+    });
+    renderComparison();
+  }
+  for(const e of [from,to,status,...counts])e.addEventListener('input',preview);
+  $p('pfApply').addEventListener('click',()=>{
+    const parts=$p('pfBulk').value.split(';').map(s=>s.trim().replace(/\s/g,''));
+    const full=parts.length===counts.length+3,values=full?parts.slice(3):parts;
+    if(full&&(!premiumFunnelDays(parts[0],parts[1])||!['before','after'].includes(parts[2])))return toast('Проверьте даты ГГГГ-ММ-ДД и статус before/after.','err');
+    if(values.length!==counts.length||values.some(s=>s!==''&&(!/^\d+$/.test(s)||!Number.isSafeInteger(Number(s)))))return toast('Введите шесть целых неотрицательных чисел через точку с запятой.','err');
+    if(full){from.value=parts[0];to.value=parts[1];status.value=parts[2];}
+    counts.forEach((e,i)=>e.value=values[i]);preview();
+  });
+  $p('pfSave').addEventListener('click',()=>{
+    const r=data();
+    if(!premiumFunnelValidate(r)||r.to>=todayISO())return toast('Укажите завершённый период, статус Premium и хотя бы одно корректное количество.','err');
+    if(history.some(x=>x.from===r.from&&x.to===r.to&&x.status!==r.status))return toast('Для этих дат уже сохранено наблюдение с другим статусом Premium.','err');
+    const old=history,oldB=bKey,oldA=aKey,key=premiumFunnelKey(r);
+    history=[...history.filter(x=>premiumFunnelKey(x)!==key),r];
+    if(r.status==='before')bKey=key;else aKey=key;
+    if(!persist()){history=old;bKey=oldB;aKey=oldA;return;}
+    renderHistory();toast('Наблюдение сохранено в браузере','ok');
+  });
+  for(const sel of [before,after])sel.addEventListener('change',()=>{
+    const oldB=bKey,oldA=aKey;bKey=before.value;aKey=after.value;
+    if(!persist()){bKey=oldB;aKey=oldA;before.value=bKey;after.value=aKey;}
+    renderComparison();
+  });
+  preview();renderHistory();
+}
 function premiumPanel(M,F,months){
   const p=premiumPeriod(M,F);
   const money=x=>x==null?'—':rub(x,2);
@@ -2122,11 +2228,11 @@ function premiumPanel(M,F,months){
   <label>Падение продаж без Premium, %<br><input id="premiumDrop" aria-label="Падение продаж без Premium, %" type="number" min="0" max="100" step="1"></label>
   <label>Доп. расходы без Premium за месяц, ₽<br><input id="premiumExtra" aria-label="Доп. расходы без Premium за месяц, ₽" type="number" min="0" step="0.01"></label></div>
   <div id="premiumResult"></div><p class="small muted">Исходная цена 9 990 ₽/мес — по предоставленному ранее тарифу. Дополнительные расходы без подписки (например, замена её функций) — по вашему сценарию. Прибыль до стоимости Premium и продажи экстраполируются пропорционально дням; остальные удельные расходы, рекламная стратегия, ассортименты, баллы и ставки предполагаются неизменными. Фиксированные расходы кроме Premium здесь также масштабируются вместе с объёмом продаж. Сезонность, изменения видимости, тарифов и запаздывание возвратов могут изменить результат. Не является причинной оценкой.</p>`}
-  <div class="divider"></div><h3>Контроль до и после</h3><p class="small muted">Выберите два разных непересекающихся месяца, в которых статус подписки известен. Для неполных месяцев сравниваем показатели за день. Выбранный месяц сам по себе не подтверждает включение или отключение Premium.</p>
+  <div class="divider"></div><h3>Финансы и позиции — контроль до и после</h3><p class="small muted">Выберите два разных непересекающихся месяца, в которых статус подписки известен. Для неполных месяцев сравниваем показатели за день. Выбранный месяц сам по себе не подтверждает включение или отключение Premium.</p>
   <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px"><label>До (Premium включён)<br><select id="premiumBefore"><option value="">Выберите месяц</option>${options}</select></label><label>После (Premium отключён)<br><select id="premiumAfter"><option value="">Выберите месяц</option>${options}</select></label></div>
-  <p class="small muted">Показы, посещения карточек и заказы всего магазина — вручную из воронки Ozon за те же даты; пропуски не считаются нулями. Поисковые позиции — последние сохранённые наблюдения по SKU в каждом периоде. Снимайте их по одному поисковому запросу и одинаковым условиям.</p>
+  <p class="small muted">Поисковые позиции — последние сохранённые наблюдения по SKU в каждом финансовом периоде. Снимайте их по одному поисковому запросу и одинаковым условиям. Для воронки с другими датами используйте отдельный блок ниже.</p><details><summary>Прежние ручные показатели (только за даты финансовых периодов)</summary>
   <div id="premiumManual" class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">${['before','after'].flatMap(k=>[['impressions','Показы'],['visits','Посещения'],['orders','Заказы']].map(([f,l])=>`<label>${l} (${k==='before'?'до':'после'})<br><input data-premium-metric="${k}-${f}" type="number" min="0" step="1" aria-label="${l} (${k==='before'?'до':'после'})"></label>`)).join('')}</div>
-  <button class="btn" type="button" id="premiumSave">Сохранить параметры и наблюдения в браузере</button><div id="premiumCompare"></div></div>`;
+  </details><button class="btn" type="button" id="premiumSave">Сохранить финансовые параметры в браузере</button><div id="premiumCompare"></div>${premiumFunnelPanel()}</div>`;
 }
 function bindPremiumPanel(el,M,F,months){
   const panel=el.querySelector('#premiumPanel');if(!panel)return;
@@ -2192,6 +2298,7 @@ function bindPremiumPanel(el,M,F,months){
   for(const e of [bs,as])e.addEventListener('change',()=>{loadManual();renderCompare();});
   for(const e of manual)e.addEventListener('input',renderCompare);
   loadManual();renderCompare();
+  bindPremiumFunnel(panel);
   panel.querySelector('#premiumSave').addEventListener('click',()=>{
     // Незавершённый прогноз допустимо сохранить как черновик; результат останется заблокирован до заполнения полей.
     const v=getManual();if(Object.values(v).some(x=>x!==null&&(!Number.isInteger(x)||x<0)))return toast('Показатели воронки должны быть целыми неотрицательными числами.','err');
