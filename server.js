@@ -4,6 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { periodOzz, allocateOzzAccruals, allocateOzzComparison } from './lib/ozonOzz.js';
 import { loadEnv } from './lib/env.js';
 import { getDb, saveDb } from './lib/db.js';
 import { getSettings } from './lib/settings.js';
@@ -70,23 +71,28 @@ function ozonReports() {
     return { on: true, at: st.lastOkAt || null, error: st.error || raw?.reportsError || null, datasets: raw?.reports || [] };
   };
   const seller = part('ozon'), perf = part('ozonPerf');
+  const ozz = perf.on ? db.raw.ozonPerf?.ozz : null;
+  const samePeriod = (a,b) => a?.from === b?.from && a?.to === b?.to;
+  const alloc = (ds, ads) => ds?.type === 'accruals' ? allocateOzzAccruals(ds, periodOzz(ozz, ds.period), ads?.data?.campaigns) : ds;
   // Окна вкладки «План»: начисления продавца + реклама Performance (если есть), иначе реклама из начислений
   const perfWin = on.includes('ozonPerf') ? db.raw.ozonPerf?.windows || [] : [];
   const windows = seller.on ? (db.raw.ozon?.windows || []).map(w => {
     const pa = perfWin.find(x => x.key === w.key);
-    return { key: w.key, label: w.label, from: w.from, to: w.to, datasets: [w.accruals, pa ? pa.ads : w.ads].filter(Boolean) };
+    return { key: w.key, label: w.label, from: w.from, to: w.to, datasets: [alloc(w.accruals, pa?.ads), pa ? pa.ads : w.ads].filter(Boolean) };
   }) : [];
   const campaigns = on.includes('ozonPerf') ? (db.raw.ozonPerf?.campaigns || []).map(c => ({ id: c.id, name: c.name, status: c.status, daily: c.daily })) : [];
   const comparison = seller.on ? (db.raw.ozon?.comparison || []).map(w=>{
     const a=perf.on && (db.raw.ozonPerf?.comparison||[]).find(x=>x.key===w.key&&x.from===w.from&&x.to===w.to);
-    return {...w,ads:a?.ads||null,adsAt:a?.at||null};
+    const detail=periodOzz(ozz,w.finance?.period);
+    const finance=allocateOzzComparison(w.finance,detail,a?.ads?.campaigns);
+    return {...w,ads:a?.ads||null,adsAt:a?.at||null,ozz:detail,ozzFinance:finance===w.finance?null:finance};
   }) : [];
   return {
     comparison, windows, campaigns, config: db.store.ozonConfig || null,
     seller: { on: seller.on, at: seller.at, error: seller.error },
-    perf: { on: perf.on, at: perf.at, error: perf.error },
+    perf: { on: perf.on, at: perf.at, error: perf.error, ozzError: Object.values(ozz||{}).findLast(x=>x.error)?.error||null },
     // Реклама из начислений нужна, только если за этот месяц нет данных Ozon Performance
-    datasets: [...seller.datasets.filter(d => !(d.data?.spendOnly && perf.datasets.some(x => x.period?.from === d.period?.from))), ...perf.datasets],
+    datasets: [...seller.datasets.filter(d => !(d.data?.spendOnly && perf.datasets.some(x => x.period?.from === d.period?.from))).map(d=>alloc(d,perf.datasets.find(x=>samePeriod(x.period,d.period)))), ...perf.datasets],
     lastSync: db.lastSync, syncing: isSyncing()
   };
 }
@@ -341,3 +347,4 @@ server.listen(PORT, HOST, () => {
   setInterval(() => maybeSendDigests().catch(e => console.error('[telegram]', e.message)), 60000).unref();
   startTelegram();
 });
+
