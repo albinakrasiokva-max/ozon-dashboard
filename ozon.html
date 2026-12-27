@@ -1865,9 +1865,37 @@ function emptyState() {
 /* =====================================================================
    7. ВКЛАДКА «ОБЗОР»
    ===================================================================== */
+function ozonMonitorPanel(){
+  const m=S.api?.monitor;
+  if(!m)return '';
+  const x=m.current;
+  if(!x)return `<div class="panel"><h2>Ежедневный мониторинг</h2><p class="warn">${esc(m.error||'Нет результатов проверки.')}</p></div>`;
+  const money=v=>Number.isFinite(v)?rub(v,2):'—',number=v=>Number.isFinite(v)?v.toLocaleString('ru-RU',{maximumFractionDigits:2}):'—';
+  const pctChange=v=>Number.isFinite(v)?(v>0?'+':'')+number(v)+'%':'—';
+  const states={ok:'свежие данные',partial:'неполные отчёты',stale:'нет свежих данных',error:'ошибка',off:'не подключён'};
+  const state=s=>`<span class="${s.state==='ok'?'pos':s.state==='error'?'neg':'warn'}">${esc(states[s.state]||'неизвестно')}</span>`;
+  const metric=(label,val)=>`<div><div class="small muted">${label}</div><b style="font-size:20px">${val}</b></div>`;
+  const history=Array.isArray(m.history)?m.history:[];
+  return `<div class="panel"><div class="panel-head"><h2>Ежедневный мониторинг</h2><p>Проверка по существующей синхронизации Ozon, даже когда браузер закрыт. История на сервере: один обновляемый срез за день после 09:00 МСК, до 90 дней.</p></div>
+  <p class="small muted">Проверка: ${esc(x.day)} · завершённые 7 дней: ${esc(x.period.from)} – ${esc(x.period.to)} · ${x.syncAt?'последняя синхронизация '+esc(timeRu(x.syncAt)):'синхронизации ещё нет'}</p>
+  <div class="grid2">${x.sources.map(s=>`<div><b>${s.key==='ozon'?'Seller API':'Performance API'}</b> — ${state(s)}<div class="small muted">${s.at?esc(timeRu(s.at)):'—'}</div></div>`).join('')}</div>
+  <div class="grid3" style="margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+  ${metric('Заказано вчера, шт.',number(x.orders))}${metric('Заказано вчера на сумму',money(x.orderedAmount))}
+  ${metric('Доход за 7 дней',money(x.current?.income))}${metric('Реализовано минус возвраты',number(x.current?.qty))}
+  ${metric('Расход рекламы за 7 дней',money(x.current?.ads))}${metric('Предварительная прибыль за 7 дней',money(x.current?.profit))}
+  ${metric('Динамика реализаций',pctChange(x.delta?.qty))}${metric('Динамика рекламы',pctChange(x.delta?.ads))}${metric('Изменение прибыли',money(x.delta?.profit))}
+  ${metric('Доля рекламы в доходе',Number.isFinite(x.current?.drr)?number(x.current.drr)+'%':'—')}${metric('SKU с малым запасом',number(x.low?.length))}${metric('SKU с расчётным убытком',number(x.losses?.length))}
+  </div>
+  <p class="small muted">Финансы за 7 дней — предварительно по начислениям, без отдельной детализации выкупов; резерв налога и известная себестоимость. Общие расходы по SKU распределены расчётно; при неполных данных показатели не заполняются. Динамика относительно предыдущих 7 дней, не причинная оценка Premium.</p>
+  <h3>Что проверить сегодня</h3><ul class="insights">${x.notices.length?x.notices.map(n=>`<li class="${n.level==='critical'?'neg':'warn'}"><span>${esc(n.text)}</span></li>`).join(''):'<li class="pos"><span>По проверяемым показателям предупреждений нет.</span></li>'}</ul>
+  ${x.low?.length?`<h3>Остатки</h3><div class="tbl"><table><thead><tr><th>Товар</th><th>Доступно, шт.</th><th>Хватит, дней</th></tr></thead><tbody>${x.low.map(r=>`<tr><td>${esc(r.name)} · SKU ${esc(r.sku)}</td><td class="num">${number(r.available)}</td><td class="num">${number(r.days)}</td></tr>`).join('')}</tbody></table></div>`:''}
+  ${x.losses?.length?`<h3>Проверить предварительные убытки по товарам</h3><div class="tbl"><table><thead><tr><th>Товар</th><th>Расчёт за 7 дней</th></tr></thead><tbody>${x.losses.map(r=>`<tr><td>${esc(r.name)} · SKU ${esc(r.sku)}</td><td class="num neg">${money(r.profit)}</td></tr>`).join('')}</tbody></table></div>`:''}
+  <details><summary>История ежедневных проверок (${history.length})</summary><div class="tbl"><table><thead><tr><th>Дата проверки</th><th>Окно</th><th>Seller / Performance</th><th>Реализации</th><th>Реклама</th><th>Прибыль</th><th>Предупреждения</th></tr></thead><tbody>${history.length?history.map(r=>`<tr><td>${esc(r.day)}</td><td>${esc(r.period.from)} – ${esc(r.period.to)}</td><td>${r.sources.map(state).join(' / ')}</td><td class="num">${number(r.current?.qty)}</td><td class="num">${money(r.current?.ads)}</td><td class="num">${money(r.current?.profit)}</td><td>${number(r.notices?.length)}</td></tr>`).join(''):'<tr><td colspan="7">История появится после первой серверной проверки.</td></tr>'}</tbody></table></div></details>
+  </div>`;
+}
 function renderOverview() {
   const M = S.model, el = $('#tab-overview');
-  if (!M.have.any) { el.innerHTML = emptyState(); return; }
+  if (!M.have.any) { el.innerHTML = ozonMonitorPanel()+emptyState(); return; }
   const T = M.totals, ins = buildInsights(M);
   const known = M.skus.filter(s => s.profitKnown);
   const top = [...known].sort((a, b) => b.profit - a.profit).slice(0, 5);
@@ -1878,6 +1906,7 @@ function renderOverview() {
   const list = arr => arr.length ? `<ol class="insights">${arr.map(s => `<li class="${s.profit < 0 ? 'neg' : 'pos'}"><span><span style="display:flex;justify-content:space-between;gap:12px"><span>${esc(short(s.name, 56))}</span><b class="${s.profit < 0 ? 'neg' : ''}" style="white-space:nowrap">${rub(s.profit)}</b></span><span class="small muted">арт. ${esc(s.article || '—')}, маржа ${pct(s.margin)}</span></span></li>`).join('')}</ol>` : stub('Нет товаров с посчитанной прибылью.');
   el.innerHTML = `
     <div class="stack">
+      ${ozonMonitorPanel()}
       <div class="panel"><div class="panel-head"><h2>Выводы за ${S.period === 'all' ? 'все загруженные данные' : monthLabel(S.period).toLowerCase()}</h2></div>
         <ul class="insights">${ins.map(i => `<li class="${i.cls}"><span>${i.html}</span></li>`).join('')}</ul>
         ${M.notes.map(n => `<p class="small warn" style="margin-top:10px">${esc(n)}</p>`).join('')}</div>
@@ -3656,7 +3685,7 @@ async function loadFromApi({ quiet = true } = {}) {
     else taken.push(ds);
   }
   S.datasets = [...manual, ...taken];
-  S.api = { seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
+  S.api = { monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
   // Себестоимость, введённая в другом браузере, — если здесь её нет
   let pulled = false;
   for (const [sku, v] of Object.entries(j.config?.costs || {})) if (!S.costs[sku] && !S.datasets.some(d => d.data?.cost?.[sku] != null)) { S.costs[sku] = { v, ts: j.config.at }; pulled = true; }
