@@ -258,6 +258,7 @@ th.sticky-col{z-index:3;background:var(--raised)}
   <button role="tab" data-tab="products">Товары</button>
   <button role="tab" data-tab="ads">Реклама и воронка</button>
   <button role="tab" data-tab="compare">Сравнение рекламы</button>
+  <button role="tab" data-tab="prices">Цены и продвижение</button>
   <button role="tab" data-tab="stock">Остатки</button>
   <button role="tab" data-tab="data">Данные и настройки</button>
 </nav>
@@ -270,6 +271,7 @@ th.sticky-col{z-index:3;background:var(--raised)}
   <section class="tab" id="tab-products" role="tabpanel" hidden></section>
   <section class="tab" id="tab-ads" role="tabpanel" hidden></section>
   <section class="tab" id="tab-compare" role="tabpanel" hidden></section>
+  <section class="tab" id="tab-prices" role="tabpanel" hidden></section>
   <section class="tab" id="tab-stock" role="tabpanel" hidden></section>
   <section class="tab" id="tab-data" role="tabpanel" hidden></section>
 </main>
@@ -2930,7 +2932,77 @@ async function loadCompareFiles(i,files){
   if(S.ui.tab==='compare')renderCompare();
 }
 
-const RENDER = { compare: renderCompare, overview: renderOverview, today: renderToday, plan: renderPlan, finance: renderFinance, units: renderUnits, products: renderProducts, ads: renderAds, stock: renderStock, data: renderData };
+function renderPrices(){
+  const el=$('#tab-prices');
+  const M=S.model;
+  const cached=LS.get('priceObservations',[]);
+  const history=Array.isArray(cached)?cached.filter(x=>x&&typeof x.sku==='string'&&typeof x.day==='string'): [];
+  const active=(M?.skus||[]).filter(s=>!(S.settings.archived||[]).map(String).includes(String(s.sku)));
+  const latest=new Map();
+  const sorted=[...history].sort((a,b)=>b.day.localeCompare(a.day)||String(b.savedAt||'').localeCompare(String(a.savedAt||'')));
+  for(const r of sorted)if(!latest.has(r.sku))latest.set(r.sku,r);
+  const old=el.querySelector('form');
+  const draft=old?Object.fromEntries(new FormData(old)):null;
+  const money=v=>v==null?'—':rub(v,2);
+  const value=v=>v==null?'—':esc(String(v));
+  const indexList=['Без индекса','Невыгодный','Умеренный','Выгодный','Супер-выгодный'];
+  const names=new Map(active.map(s=>[String(s.sku),s.name||String(s.sku)]));
+  function cells(r){
+    return `<td>${value(r?.day)}</td><td class="num">${money(r?.buyer)}</td><td class="num">${money(r?.seller)}</td><td class="num">${money(r?.competitor)}</td><td>${value(r?.index)}</td><td class="num">${r?.boost==null?'—':value(r.boost)+'%'}</td><td class="num">${value(r?.position)}</td>`;
+  }
+  const summary=active.map(s=>{
+    const r=latest.get(String(s.sku));
+    const known=s.hasSales&&s.profitKnown&&M.taxSet&&Number.isFinite(s.ppu);
+    const u=known?unitRow(s):null;
+    const floor=u&&Number.isFinite(u.price)?Math.max(0,u.price-s.ppu):null;
+    const note=!r?'Внести наблюдение':!known?'Проверить юнит-экономику':s.ppu<0?'Проверить расходы и цену':r.index==='Невыгодный'?'Сверить сопоставимость конкурентов':'Наблюдать без резких изменений';
+    return `<tr><td>${esc(s.name||String(s.sku))}<div class="small muted">SKU ${esc(String(s.sku))}</div></td>${cells(r)}<td class="num">${s.hasSales?money(unitRow(s).ads):'—'}</td><td class="num ${known?(s.ppu<0?'neg':'pos'):''}">${known?money(s.ppu):'—'}</td><td class="num">${money(floor)}</td><td>${esc(note)}</td></tr>`;
+  }).join('');
+  el.innerHTML=`<div class="stack">
+  <div class="panel"><div class="panel-head"><h2>Цены и продвижение</h2><p>Фиксируйте цены и видимость товаров из кабинета Ozon вручную. История сохраняется только в этом браузере, отдельно от финансов и сервера.</p></div>
+  <form id="priceObservationForm"><div class="filters">
+  <label>Товар<br><select name="sku" required><option value="">Выберите товар</option>${active.map(s=>`<option value="${esc(String(s.sku))}">${esc(s.name||String(s.sku))} · ${esc(String(s.sku))}</option>`).join('')}</select></label>
+  <label>Дата<br><input name="day" type="date" required value="${todayISO()}" max="${todayISO()}"></label>
+  <label>Цена на сайте, ₽<br><input name="buyer" type="number" min="0.01" step="0.01"></label>
+  <label>Цена реализации, ₽<br><input name="seller" type="number" min="0.01" step="0.01"></label>
+  <label>Цена конкурента, ₽<br><input name="competitor" type="number" min="0.01" step="0.01"></label>
+  <label>Индекс цен<br><select name="index"><option value="">Не проверен</option>${indexList.map(x=>`<option>${esc(x)}</option>`).join('')}</select></label>
+  <label>Бустинг, %<br><input name="boost" type="number" min="0" step="0.1"></label>
+  <label>Позиция в поиске<br><input name="position" type="number" min="1" step="1"></label>
+  </div><div class="filters"><button type="submit" class="btn" ${active.length?'':'disabled'}>Сохранить наблюдение</button><button type="button" id="priceExport" class="btn" ${history.length?'':'disabled'}>Скачать историю CSV</button></div></form></div>
+  <div class="panel"><div class="panel-head"><h2>Последние наблюдения и экономика</h2><p>Реклама и прибыль на штуку — по выбранному финансовому периоду. Ориентир нулевой прибыли вычисляется по исторической цене продажи и прибыли при неизменных расходах на штуку; это не точная минимальная цена при новой ставке, комиссии или налоговой базе.</p></div>
+  <div class="tbl"><table><thead><tr><th>Товар</th><th>Дата</th><th>Цена сайта</th><th>Цена реализации</th><th>Конкурент</th><th>Индекс</th><th>Бустинг</th><th>Позиция</th><th>Реклама/шт</th><th>Прибыль/шт</th><th>Ориентир нуля, ₽</th><th>Рекомендация</th></tr></thead><tbody>${summary||'<tr><td colspan="12">Нет активных товаров в данных выбранного периода.</td></tr>'}</tbody></table></div></div>
+  <div class="panel"><div class="panel-head"><h2>История</h2><p>Одна запись на товар и дату. Повторное сохранение за ту же дату требует подтверждения.</p></div>
+  <div class="tbl"><table><thead><tr><th>Товар</th><th>Дата</th><th>Цена сайта</th><th>Цена реализации</th><th>Конкурент</th><th>Индекс</th><th>Бустинг</th><th>Позиция</th></tr></thead><tbody>${sorted.map(r=>`<tr><td>${esc(names.get(r.sku)||r.sku)}</td>${cells(r)}</tr>`).join('')||'<tr><td colspan="8">Записей пока нет.</td></tr>'}</tbody></table></div></div></div>`;
+  const form=el.querySelector('form');
+  if(draft)for(const [k,v] of Object.entries(draft))if(form.elements.namedItem(k))form.elements.namedItem(k).value=v;
+  form.addEventListener('submit',e=>{
+    e.preventDefault();
+    const fd=new FormData(form);
+    const sku=String(fd.get('sku')||'');
+    const day=String(fd.get('day')||'');
+    if(!names.has(sku)||!/^\d{4}-\d{2}-\d{2}$/.test(day)||day>todayISO())return toast('Проверьте товар и дату.','err');
+    const r={sku,day,savedAt:new Date().toISOString()};
+    for(const k of ['buyer','seller','competitor','boost','position']){
+      const raw=String(fd.get(k)||'').trim();
+      r[k]=raw===''?null:Number(raw);
+      if(r[k]!=null&&(!Number.isFinite(r[k])||r[k]<(k==='boost'?0:k==='position'?1:0.01)||(k==='position'&&!Number.isInteger(r[k]))))return toast('Проверьте числовые значения.','err');
+    }
+    r.index=indexList.includes(fd.get('index'))?String(fd.get('index')):null;
+    if(['buyer','seller','competitor','boost','position','index'].every(k=>r[k]==null))return toast('Заполните хотя бы один показатель.','err');
+    if(history.some(x=>x.sku===sku&&x.day===day)&&!window.confirm('Заменить наблюдение за эту дату?'))return;
+    if(!LS.set('priceObservations',[...history.filter(x=>x.sku!==sku||x.day!==day),r]))return;
+    toast('Наблюдение сохранено','ok');
+    renderPrices();
+  });
+  el.querySelector('#priceExport').addEventListener('click',()=>{
+    const keys=['sku','day','buyer','seller','competitor','index','boost','position'];
+    const csv=[['SKU','Дата','Цена сайта','Цена реализации','Конкурент','Индекс','Бустинг','Позиция'],...sorted.map(r=>keys.map(k=>r[k]??''))].map(row=>row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(';')).join('\r\n');
+    const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+    const a=document.createElement('a');a.href=url;a.download='ozon-prices-history.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+}
+const RENDER = { prices: renderPrices, compare: renderCompare, overview: renderOverview, today: renderToday, plan: renderPlan, finance: renderFinance, units: renderUnits, products: renderProducts, ads: renderAds, stock: renderStock, data: renderData };
 function recomputeAll() {
   try { S.model = buildModel(S.period); }
   catch (e) { console.error(e); toast('Ошибка расчёта: ' + e.message, 'err'); return; }
