@@ -2973,26 +2973,55 @@ function priceTrendMarkup(history,sku){
   return `<div class="filters">${series.map(([k,label,color])=>`<span class="small"><span style="display:inline-block;width:12px;height:3px;vertical-align:middle;background:${color};margin-right:5px"></span>${esc(label)}</span>`).join('')}</div><svg viewBox="0 0 700 240" style="width:100%;max-height:320px" role="img" aria-label="Динамика цен по датам, в рублях">${grid}${lines}${dates}</svg><p class="small muted">По датам наблюдений. Пропущенные значения не считаются нулём.</p>`;
 }
 function calculatePriceScenario(v){
-  const fields=['income','cost','logistics','storage','returns','other','premium','extraAds','commission','acquiring','tax','ozzRate','ozzShare','ozzBase','targetProfit','targetMargin'];
-  for(const k of fields){if(typeof v[k]!=='number'||!Number.isFinite(v[k])||v[k]<0)return {error:'Заполните все параметры неотрицательными числами.'};}
+  const fields=['income','cost','logistics','storage','returns','other','premium','extraAds','commission','points','acquiring','tax','ozzRate','ozzShare','ozzBase','targetProfit','targetMargin'];
+  for(const k of fields){if(typeof v[k]!=='number'||!Number.isFinite(v[k])||(k!=='points'&&v[k]<0))return {error:'Заполните все параметры числами. Только корректировки баллов могут быть отрицательными.'};}
   if(v.income<=0||['commission','acquiring','tax','ozzRate','ozzShare'].some(k=>v[k]>100)||v.targetMargin>=100)return {error:'Проверьте доход и процентные ставки.'};
   const ozz=v.ozzRate/100*v.ozzShare/100*v.ozzBase/100;
   const rate=v.commission/100+v.acquiring/100+v.tax/100+ozz;
   const fixed=['cost','logistics','storage','returns','other','premium','extraAds'].reduce((a,k)=>a+v[k],0);
-  const profit=v.income*(1-rate)-fixed;
-  if(![rate,fixed,profit,v.income*ozz+v.extraAds,profit/v.income].every(Number.isFinite))return {error:'Слишком большие значения параметров.'};
-  const ceil=x=>Number.isFinite(x*100)?Math.ceil((x-1e-9)*100)/100:null;
-  const incomeFor=(target,margin=0)=>1-rate-margin>1e-12?ceil((fixed+target)/(1-rate-margin)):null;
-  return {fixed,rate,ozz,ads:v.income*ozz+v.extraAds,profit,margin:profit/v.income,breakEven:incomeFor(0),targetIncome:incomeFor(v.targetProfit),marginIncome:incomeFor(0,v.targetMargin/100)};
+  const ads=v.income*ozz+v.extraAds;
+  const profit=v.income*(1-rate)-fixed+v.points;
+  const target=Math.max(v.targetProfit,v.income*v.targetMargin/100);
+  const available=profit+ads-target;
+  if(![rate,fixed,profit,ads,profit/v.income,target,available,available/v.income].every(Number.isFinite))return {error:'Слишком большие значения параметров.'};
+  const ceil=x=>Number.isFinite(x*100)?Math.max(0,Math.ceil((x-1e-9)*100)/100):null;
+  const incomeFor=(goal,margin=0)=>1-rate-margin>1e-12?ceil((fixed-v.points+goal)/(1-rate-margin)):null;
+  const targetIncome=incomeFor(v.targetProfit),marginIncome=incomeFor(0,v.targetMargin/100);
+  return {fixed,rate,ozz,ads,profit,margin:profit/v.income,breakEven:incomeFor(0),targetIncome,marginIncome,bothIncome:targetIncome===null||marginIncome===null?null:Math.max(targetIncome,marginIncome),available,maxAds:available>=0?Math.floor((available+1e-9)*100)/100:null,maxDrr:available>=0?Math.floor((available/v.income*100+1e-9)*100)/100:null};
 }
 function priceScenarioSeed(s,taxRate){
-  const positive=x=>typeof x==='number'&&Number.isFinite(x)&&x>=0?Math.round(x*100)/100:null;
+  const signed=x=>typeof x==='number'&&Number.isFinite(x)?Math.round(x*100)/100:null;
+  const positive=x=>typeof x==='number'&&Number.isFinite(x)&&x>=-1e-8?Math.max(0,Math.round(x*100)/100):null;
   const hasFees=s.hasSales&&s.feeSrc!=='none';
   const u=hasFees?unitRow(s):null;
   const amount=positive(s.hasSales?s.gross/s.soldQty:null);
   const rate=x=>u&&amount>0?positive(x/amount*100):null;
+  const points=hasFees&&typeof s.points==='number'&&Number.isFinite(s.points)?s.points/s.soldQty:null;
   const premium=hasFees?positive(s.subscription/s.soldQty):null;
-  return {income:amount,cost:positive(s.cost?.v),logistics:u?positive(u.log):null,storage:u?positive(u.stor):null,returns:u?positive(u.retpen):null,other:u&&premium!==null?positive(u.other-s.subscription/s.soldQty):null,premium,extraAds:0,commission:rate(u?.comm),acquiring:rate(u?.acq),tax:positive(taxRate),ozzRate:6,ozzShare:100,ozzBase:100,targetProfit:50,targetMargin:15};
+  // В модели начислений s.fees.commission уже уменьшена на s.points.
+  // Восстанавливаем комиссию до зачёта баллов, затем добавляем баллы ровно один раз.
+  return {income:amount,cost:positive(s.cost?.v),logistics:u?positive(u.log):null,storage:u?positive(u.stor):null,returns:u&&Number.isFinite(u.retpen)?positive(Math.max(0,u.retpen)):null,other:u&&premium!==null?positive(u.other-s.subscription/s.soldQty):null,premium,extraAds:0,commission:points!==null?rate(u.comm+points):null,points:signed(points),acquiring:rate(u?.acq),tax:positive(taxRate),ozzRate:6,ozzShare:100,ozzBase:100,targetProfit:50,targetMargin:15};
+}
+function scenarioLimitLabel(r){
+  return r.maxAds===null?'Нет запаса (не хватает '+rub(-r.available,2)+')':rub(r.maxAds,2);
+}
+function priceProfitSummary(active,taxRate,auditText){
+  const money=x=>x==null?'—':rub(x,2);
+  const percent=x=>x==null?'—':x.toLocaleString('ru-RU',{maximumFractionDigits:2})+'%';
+  const pair=(a,b)=>`<div>${a}</div><div class="small muted">${b}</div>`;
+  const rows=active.map(s=>{
+    const v=priceScenarioSeed(s,taxRate),r=calculatePriceScenario(v);
+    const name=`<td>${esc(s.name||String(s.sku))}<div class="small muted">SKU ${esc(String(s.sku))} · ${s.feeSrc==='report'?'удержания из отчёта':s.feeSrc==='rates'?'оценка по ставкам':'нет удержаний'}</div></td>`;
+    const base=`<td class="num">${money(v.income)}</td><td class="num">${percent(v.commission)}</td><td class="num">${money(v.points)}</td><td class="num">${money(v.premium)}</td>`;
+    if(r.error)return '<tr>'+name+base+'<td colspan="6" class="warn">Нет полного расчёта: проверьте параметры в калькуляторе</td></tr>';
+    const n=calculatePriceScenario({...v,premium:0});
+    const advice=r.profit<0?'Проверить экономику и рекламу':r.available<0?'Цель недостижима даже без рекламы':r.ads>r.maxAds?'Расход выше целевого лимита':'В пределах расчётного лимита';
+    const p=x=>`<span class="${x>=0?'pos':'neg'}">${money(x)}</span>`;
+    return `<tr>${name}${base}<td class="num">${pair(p(r.profit),p(n.profit))}</td><td class="num">${pair(money(r.breakEven),money(n.breakEven))}</td><td class="num">${pair(money(r.bothIncome),money(n.bothIncome))}</td><td class="num">${pair(esc(scenarioLimitLabel(r)),esc(scenarioLimitLabel(n)))}</td><td class="num">${pair(percent(r.maxDrr),percent(n.maxDrr))}</td><td>${esc(advice)}</td></tr>`;
+  }).join('');
+  return `<div class="panel"><div class="panel-head"><h2>Управление рентабельностью</h2><p>Автоматический сценарий за выбранный финансовый период: ОЗЗ 6%, 100% единиц, база 100% дохода, прочая реклама 0 ₽; одновременно прибыль от 50 ₽/шт и маржа от 15%. В каждой паре первая строка — с текущими расходами на Premium, вторая — без подписки.</p></div>
+  <p class="small muted">${esc(auditText)} Расчёт по данным периода, без индивидуальных сохранённых сценариев. Баллы — чистый зачёт из начислений на реализованную единицу; предполагается неизменная сумма баллов на штуку. При существенном изменении цены нужно пересчитать баллы и ставки; не используйте доход безубыточности как готовую цену на витрине. Комиссия до зачёта, эффективная ставка от дохода продавца, не тариф Ozon. Отрицательные исторические расходы по возвратам не прогнозируются (резерв 0). Налоговый резерв рассчитан от дохода до возвратов. Сценарий без подписки не учитывает возможные изменения тарифов, видимости, объёма продаж или баллов. Лимит рекламы — суммарный расход на штуку с сохранением обеих целей. Предельная ДРР здесь — доля этого расхода в модельном доходе продавца, не ДРР рекламной кампании.</p>
+  <div class="tbl"><table><thead><tr><th>Товар</th><th>Доход/шт</th><th>Комиссия до баллов</th><th>Баллы/шт</th><th>Premium/шт</th><th>Прибыль/шт<br>с / без</th><th>Доход безубыт.<br>с / без</th><th>Доход для целей<br>с / без</th><th>Лимит рекламы/шт<br>с / без</th><th>Предельная ДРР<br>с / без</th><th>Рекомендация (с Premium)</th></tr></thead><tbody>${rows||'<tr><td colspan="11">Нет товаров</td></tr>'}</tbody></table></div></div>`;
 }
 function priceScenarioPanel(active){
   const names=active.map(s=>`<option value="${esc(String(s.sku))}">${esc(s.name||String(s.sku))} · ${esc(String(s.sku))}</option>`).join('');
@@ -3006,15 +3035,17 @@ function bindPriceScenario(el,active,latest,auditText){
   const inputArea=panel.querySelector('#scenarioInputs');
   const resultArea=panel.querySelector('#scenarioResult');
   const source=panel.querySelector('#scenarioSource');
-  const savedRaw=LS.get('priceScenarios',{});
+  const savedRaw=LS.get('priceScenariosV2',{});
+  const oldSaved=LS.get('priceScenarios',{});
   let saved=savedRaw&&typeof savedRaw==='object'&&!Array.isArray(savedRaw)?savedRaw:{};
   const drafts=S.ui.priceScenarioDrafts||={};
   const keys=[
-    ['income','Ожидаемый доход продавца, ₽/шт'],['cost','Себестоимость, ₽/шт'],['logistics','Логистика, ₽/шт'],['storage','Хранение, ₽/шт'],['returns','Резерв возвратов и штрафов, ₽/шт'],['other','Прочие расходы без подписки, ₽/шт'],['premium','Подписка, ₽/шт'],['extraAds','Прочая реклама (ОЗК и др.), ₽/шт'],['commission','Эффективная комиссия, %'],['acquiring','Эквайринг, %'],['tax','Налоговый резерв, %'],['ozzRate','Ставка ОЗЗ, %'],['ozzShare','Доля единиц с ОЗЗ, %'],['ozzBase','База списания ОЗЗ, % от дохода'],['targetProfit','Целевая прибыль, ₽/шт'],['targetMargin','Целевая маржа, %']
+    ['income','Ожидаемый доход продавца, ₽/шт'],['cost','Себестоимость, ₽/шт'],['logistics','Логистика, ₽/шт'],['storage','Хранение, ₽/шт'],['returns','Резерв возвратов и штрафов, ₽/шт'],['other','Прочие расходы без подписки, ₽/шт'],['premium','Подписка, ₽/шт'],['extraAds','Прочая реклама (ОЗК и др.), ₽/шт'],['commission','Комиссия до зачёта баллов, %'],['points','Зачёт баллов Ozon, ₽/шт'],['acquiring','Эквайринг, %'],['tax','Налоговый резерв, %'],['ozzRate','Ставка ОЗЗ, %'],['ozzShare','Доля единиц с ОЗЗ, %'],['ozzBase','База списания ОЗЗ, % от дохода'],['targetProfit','Целевая прибыль, ₽/шт'],['targetMargin','Целевая маржа, %']
   ];
   const find=()=>active.find(s=>String(s.sku)===sel.value);
   if(active.some(s=>String(s.sku)===S.ui.priceScenarioSku))sel.value=S.ui.priceScenarioSku;
-  function data(){return Object.fromEntries(keys.map(([k])=>{const raw=String(inputArea.querySelector('[data-scenario="'+k+'"]').value).trim();return [k,raw===''?null:Number(raw)];}));}
+  let legacyCommission=false;
+  function data(){return {...Object.fromEntries(keys.map(([k])=>{const raw=String(inputArea.querySelector('[data-scenario="'+k+'"]').value).trim();return [k,raw===''?null:Number(raw)];})),legacyCommission};}
   function renderResult(){
     const v=data(),r=calculatePriceScenario(v);
     if(r.error){resultArea.innerHTML=`<p class="warn">${esc(r.error)} Пропуски не считаются нулями.</p>`;return;}
@@ -3026,18 +3057,20 @@ function bindPriceScenario(el,active,latest,auditText){
     <div><div class="small muted">Доход безубыточности</div><b style="font-size:20px">${money(r.breakEven)}</b></div>
     <div><div class="small muted">Доход для прибыли ${money(v.targetProfit)}</div><b style="font-size:20px">${money(r.targetIncome)}</b></div>
     <div><div class="small muted">Доход для маржи ${v.targetMargin}%</div><b style="font-size:20px">${money(r.marginIncome)}</b></div></div>
-    <p class="small muted">Фиксированные расходы: ${money(r.fixed)} на штуку. Переменные расходы: ${(r.rate*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}% дохода, в том числе ОЗЗ ${(r.ozz*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}%. Модель предполагает неизменные удельные расходы, долю оплачиваемых единиц и пропорциональные базы при изменении дохода. Не является точным тарифным расчётом Ozon.</p>`;
+    <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-top:18px"><div><div class="small muted">Лимит всей рекламы (обе цели)</div><b>${esc(scenarioLimitLabel(r))}</b></div><div><div class="small muted">Предельная ДРР от дохода</div><b>${r.maxDrr===null?'—':r.maxDrr.toLocaleString('ru-RU',{maximumFractionDigits:2})+'%'}</b></div><div><div class="small muted">Прибыль без Premium</div><b>${money(calculatePriceScenario({...v,premium:0}).profit)}</b></div><div><div class="small muted">Доход для обеих целей</div><b>${money(r.bothIncome)}</b></div><div><div class="small muted">Прибыль без зачёта баллов</div><b>${money(calculatePriceScenario({...v,points:0}).profit)}</b></div></div><p class="small muted">Фиксированные расходы: ${money(r.fixed)} на штуку, зачёт баллов: ${money(v.points)}. Переменные расходы: ${(r.rate*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}% дохода, в том числе ОЗЗ ${(r.ozz*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}%. Модель предполагает неизменные удельные расходы и баллы на штуку, долю оплачиваемых единиц и пропорциональные базы. Сравнение без Premium не учитывает изменение тарифов/продаж. Лимит рекламы сохраняет обе цели, ДРР рассчитана от дохода продавца. Не является точным тарифным расчётом Ozon.</p>`;
   }
   function show(reset=false){
     const s=find();if(!s)return;
     const id=String(s.sku);S.ui.priceScenarioSku=id;
     if(reset)delete drafts[id];
-    const base=priceScenarioSeed(s,S.settings.rates.tax);
-    const savedFor=saved[id]&&typeof saved[id]==='object'?saved[id]:{};
+    const base=priceScenarioSeed(s,S.model.taxSet?S.settings.rates.tax:null);
+    const legacy=oldSaved&&typeof oldSaved[id]==='object'&&oldSaved[id]!==null?{...oldSaved[id],points:0,legacyCommission:true}:{};
+    const savedFor=saved[id]&&typeof saved[id]==='object'?saved[id]:legacy;
     const v=reset?base:{...base,...savedFor,...(drafts[id]||{})};
     const obs=latest.get(id);
-    source.innerHTML=`<p>${esc(auditText)} Исторические значения взяты из выбранного периода: эффективная комиссия после баллов — не тариф, налог и расходы приблизительны. Проверьте все поля, особенно при смене цены и тарифа. Пустое поле требует ввода. ${obs?.seller!=null?'Последняя наблюдаемая цена реализации: '+rub(obs.seller,2)+' ('+esc(obs.day)+'); она не подставляется как доход автоматически.':''} Подписку можно обнулить только в сценарии её отмены. Цели 50 ₽ и 15% — редактируемые примеры.</p>`;
-    inputArea.innerHTML=`<div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px">${keys.map(([k,label])=>`<label>${esc(label)}<br><input aria-label="${esc(label)}" data-scenario="${k}" type="number" min="0" step="0.01" style="width:100%" value="${v[k]==null?'':esc(String(v[k]))}"></label>`).join('')}</div>`;
+    source.innerHTML=`<p>${esc(auditText)} Комиссия до зачёта восстановлена из начислений, баллы учитываются отдельно как фиксированная сумма на штуку. Ставка комиссии не является тарифом Ozon. Налог и расходы приблизительны. Отрицательное сальдо по возвратам не прогнозируем (резерв 0). Проверьте все поля, особенно при смене цены и тарифа. Пустое поле требует ввода. ${obs?.seller!=null?'Последняя наблюдаемая цена реализации: '+rub(obs.seller,2)+' ('+esc(obs.day)+'); она не подставляется как доход автоматически.':''} Подписку можно обнулить только в сценарии её отмены. Цели 50 ₽ и 15% — редактируемые примеры. ${v.legacyCommission?'Сохранён старый сценарий: комиссия в нём уже после баллов, зачёт установлен 0 для исключения двойного учёта. Нажмите «Подставить данные периода», чтобы перейти к новой схеме.':''}</p>`;
+    legacyCommission=!!v.legacyCommission;
+    inputArea.innerHTML=`<div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px">${keys.map(([k,label])=>`<label>${esc(label)}<br><input aria-label="${esc(label)}" data-scenario="${k}" type="number" ${k==='points'?'':'min="0"'} step="0.01" style="width:100%" value="${v[k]==null?'':esc(String(v[k]))}"></label>`).join('')}</div>`;
     drafts[id]=data();renderResult();
   }
   sel.addEventListener('change',()=>show());
@@ -3046,7 +3079,7 @@ function bindPriceScenario(el,active,latest,auditText){
   panel.querySelector('#scenarioSave').addEventListener('click',()=>{
     const v=data();if(calculatePriceScenario(v).error)return toast('Сценарий не сохранён: проверьте параметры.','err');
     const next={...saved,[sel.value]:v};
-    if(LS.set('priceScenarios',next)){saved=next;toast('Сценарий сохранён только в браузере','ok');}
+    if(LS.set('priceScenariosV2',next)){saved=next;toast('Сценарий сохранён только в браузере','ok');}
   });
   show();
 }
@@ -3104,6 +3137,7 @@ function renderPrices(){
   <div class="panel"><div class="panel-head"><h2>Последние наблюдения и экономика</h2><p>Реклама и прибыль на штуку — по выбранному финансовому периоду, а не только после смены рекламной стратегии. <b>${esc(auditText)}</b> Ориентир нулевой прибыли вычисляется по исторической цене продажи и прибыли при неизменных расходах на штуку; это не точная минимальная цена при новой ставке, комиссии или налоговой базе.</p></div>
   <div class="tbl"><table><thead><tr><th>Товар</th><th>Дата</th><th>Цена сайта</th><th>Цена реализации</th><th>Конкурент</th><th>Индекс</th><th>Бустинг</th><th>Позиция</th><th>Реклама/шт</th><th>Прибыль/шт</th><th>Ориентир нуля, ₽</th><th>Рекомендация</th></tr></thead><tbody>${summary||'<tr><td colspan="12">Нет активных товаров в данных выбранного периода.</td></tr>'}</tbody></table></div></div>
   ${priceScenarioPanel(active)}
+  ${priceProfitSummary(active,M.taxSet?S.settings.rates.tax:null,auditText)}
   <div class="panel"><div class="panel-head"><h2>Изменения с предыдущего наблюдения</h2><p>Сравнение двух последних дат по каждому SKU: рост бустинга — в процентных пунктах; меньший номер позиции лучше. Это наблюдение, а не доказательство влияния рекламы.</p></div>
   <div class="tbl"><table><thead><tr><th>Товар</th><th>Периоды</th><th>Δ цена сайта</th><th>Δ реализация</th><th>Δ конкурент</th><th>Индекс</th><th>Δ бустинг</th><th>Δ позиция</th><th>Рекомендация</th></tr></thead><tbody>${comparisons||'<tr><td colspan="9">Нет товаров.</td></tr>'}</tbody></table></div></div>
   <div class="panel"><div class="panel-head"><h2>Динамика цен</h2></div><div class="filters"><label>Товар<br><select id="priceTrendSku">${active.map(s=>`<option value="${esc(String(s.sku))}" ${String(s.sku)===trendSku?'selected':''}>${esc(s.name||String(s.sku))}</option>`).join('')}</select></label></div><div id="priceTrendChart">${priceTrendMarkup(sorted,trendSku)}</div></div>
