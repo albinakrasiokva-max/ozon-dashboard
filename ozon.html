@@ -2073,6 +2073,131 @@ function monthlyAuditPanel(M){
   }).join('');
   return `<div class="panel"><div class="panel-head"><h2>Сверка начислений API и Excel</h2><p>При точном совпадении периода, сумм начислений, рекламы, подписки и цены продавца по SKU используем доход и количество из Excel. Расходы и выкупы остаются из API; неразнесённые расходы пересчитываются пропорционально уточнённой выручке. Резерв на налог — управленческая оценка, не налоговая декларация. При обновлении периода сверка не переносится автоматически.</p></div><button class="btn" id="monthAuditChoose">Загрузить Excel для сверки</button><input type="file" id="monthAuditInput" accept=".xlsx,.xls" hidden>${rows}<p class="small muted">Сверка хранится только в этом браузере, не изменяет API, закрывающие документы или данные сервера.</p></div>`;
 }
+// Premium: расчёт только по финансовому окну, без изменения подписки или серверных данных.
+function premiumPeriod(M,F){
+  if(!M||M.pk==='all')return {error:'Выберите отдельный месяц в верхнем фильтре.'};
+  const q=M.totals?.netQty,r=M.range;
+  if(!M.have?.acc||M.salesSrc!=='accruals'||!M.taxSet||!M.have.adExpenses||M.adSource!=='финансовые начисления'||M.totals?.partial||
+     ![F?.profit,F?.subscription,F?.income,F?.ads,q].every(Number.isFinite)||F.subscription<0||q<=0||!r||!Number.isInteger(r.days)||r.days<=0)return {error:'Недостаточно полных финансовых данных: нужны начисления, себестоимость, налог и реализованные единицы.'};
+  const intervals=datasetsFor('accruals',M.pk).map(d=>d.period).sort((a,b)=>String(a?.from).localeCompare(String(b?.from)));
+  if(!intervals.length||intervals.some((p,i)=>!p?.from||!p?.to||p.from>p.to||p.from<monthStart(M.pk)||p.to>monthEnd(M.pk)||(i&&p.from<=intervals[i-1].to))||
+     intervals[0].from!==r.from||intervals.at(-1).to!==r.to||r.days!==daysIncl(r.from,r.to)||intervals.reduce((n,p)=>n+daysIncl(p.from,p.to),0)!==r.days)return {error:'Отчёты не дают единого непересекающегося покрытия периода. Сверьте даты начислений.'};
+  return {from:r.from,to:r.to,days:r.days,q,income:F.income,profit:F.profit,subscription:F.subscription,ads:F.ads,monthDays:daysInMonth(M.pk),audit:(M.monthAudits||[]).some(a=>!a.verified)};
+}
+function calculatePremiumForecast(p,v){
+  if(p.error)return {error:p.error};
+  if(![v.monthlyFee,v.periodPremium,v.drop,v.extra,v.days].every(Number.isFinite)||v.monthlyFee<0||v.periodPremium<0||v.periodPremium>p.subscription+0.005||v.drop<0||v.drop>100||v.extra<0||!Number.isInteger(v.days)||v.days<28||v.days>31)return {error:'Проверьте стоимость, долю подписки в начислениях, срок прогноза и снижение продаж. Пропуски не считаются нулями.'};
+  const before=p.profit+v.periodPremium, per=before/p.q, contribution=before*v.days/p.days;
+  const withPremium=contribution-v.monthlyFee,without=contribution*(1-v.drop/100)-v.extra;
+  const delta=without-withPremium,save=v.monthlyFee-v.extra;
+  if(![before,per,contribution,withPremium,without,delta,save].every(Number.isFinite))return {error:'Слишком большие значения.'};
+  const threshold=contribution>0&&save>=0?Math.min(100,save/contribution*100):null;
+  const units=per>0?Math.ceil(Math.max(0,save)/per):null;
+  return {before,per,contribution,withPremium,without,delta,threshold,units,save};
+}
+function premiumPositionCompare(history,b,a,names){
+  if(!b||!a)return [];
+  const latest=p=>{
+    const m=new Map();
+    for(const r of history){
+      if(!r||typeof r.sku!=='string'||typeof r.day!=='string'||r.day<p.from||r.day>p.to||!Number.isFinite(r.position)||r.position<1)continue;
+      const o=m.get(r.sku);
+      if(!o||r.day>o.day||(r.day===o.day&&String(r.savedAt||'')>String(o.savedAt||'')))m.set(r.sku,r);
+    }
+    return m;
+  };
+  const x=latest(b),y=latest(a);
+  return [...new Set([...x.keys(),...y.keys()])].map(sku=>({sku,name:names.get(sku)||sku,b:x.get(sku),a:y.get(sku),diff:x.has(sku)&&y.has(sku)?y.get(sku).position-x.get(sku).position:null}));
+}
+function premiumPanel(M,F,months){
+  const p=premiumPeriod(M,F);
+  const money=x=>x==null?'—':rub(x,2);
+  const options=months.map(m=>`<option value="${esc(m.k)}">${esc(monthLabel(m.k))} · ${m.M.range?esc(m.M.range.from+' – '+m.M.range.to):'нет периода'}</option>`).join('');
+  return `<div class="panel" id="premiumPanel"><div class="panel-head"><h2>Эффективность Premium</h2><p>Окупаемость подписки и чувствительность прибыли к падению продаж. Только прогноз: настройки Ozon не меняются.</p></div>
+  ${p.error?`<p class="warn">${esc(p.error)}</p>`:`<div class="grid3"><div><div class="small muted">Подписки Ozon по начислениям</div><b>${money(p.subscription)}</b></div><div><div class="small muted">Расчётная прибыль за период</div><b>${money(p.profit)}</b></div><div><div class="small muted">Реализовано за вычетом возвратов</div><b>${p.q} шт.</b></div></div><p class="small muted">Период ${esc(p.from)} – ${esc(p.to)} (${p.days} дн.). Сумма в начислениях может включать другие подписки. Укажите только часть, относящуюся к Premium. ${p.audit?'Начисления API ещё не полностью сверены.':'Проверьте состав подписок по документам.'}</p>
+  <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px">
+  <label>Premium за месяц, ₽<br><input id="premiumFee" aria-label="Premium за месяц, ₽" type="number" min="0" step="0.01"></label>
+  <label>Premium в начислениях периода, ₽<br><input id="premiumActual" aria-label="Premium в начислениях периода, ₽" type="number" min="0" step="0.01"></label>
+  <label>Дней в прогнозном месяце<br><input id="premiumDays" aria-label="Дней в прогнозном месяце" type="number" min="28" max="31" step="1"></label>
+  <label>Падение продаж без Premium, %<br><input id="premiumDrop" aria-label="Падение продаж без Premium, %" type="number" min="0" max="100" step="1"></label>
+  <label>Доп. расходы без Premium за месяц, ₽<br><input id="premiumExtra" aria-label="Доп. расходы без Premium за месяц, ₽" type="number" min="0" step="0.01"></label></div>
+  <div id="premiumResult"></div><p class="small muted">Исходная цена 9 990 ₽/мес — по предоставленному ранее тарифу. Дополнительные расходы без подписки (например, замена её функций) — по вашему сценарию. Прибыль до стоимости Premium и продажи экстраполируются пропорционально дням; остальные удельные расходы, рекламная стратегия, ассортименты, баллы и ставки предполагаются неизменными. Фиксированные расходы кроме Premium здесь также масштабируются вместе с объёмом продаж. Сезонность, изменения видимости, тарифов и запаздывание возвратов могут изменить результат. Не является причинной оценкой.</p>`}
+  <div class="divider"></div><h3>Контроль до и после</h3><p class="small muted">Выберите два разных непересекающихся месяца, в которых статус подписки известен. Для неполных месяцев сравниваем показатели за день. Выбранный месяц сам по себе не подтверждает включение или отключение Premium.</p>
+  <div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px"><label>До (Premium включён)<br><select id="premiumBefore"><option value="">Выберите месяц</option>${options}</select></label><label>После (Premium отключён)<br><select id="premiumAfter"><option value="">Выберите месяц</option>${options}</select></label></div>
+  <p class="small muted">Показы, посещения карточек и заказы всего магазина — вручную из воронки Ozon за те же даты; пропуски не считаются нулями. Поисковые позиции — последние сохранённые наблюдения по SKU в каждом периоде. Снимайте их по одному поисковому запросу и одинаковым условиям.</p>
+  <div id="premiumManual" class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px">${['before','after'].flatMap(k=>[['impressions','Показы'],['visits','Посещения'],['orders','Заказы']].map(([f,l])=>`<label>${l} (${k==='before'?'до':'после'})<br><input data-premium-metric="${k}-${f}" type="number" min="0" step="1" aria-label="${l} (${k==='before'?'до':'после'})"></label>`)).join('')}</div>
+  <button class="btn" type="button" id="premiumSave">Сохранить параметры и наблюдения в браузере</button><div id="premiumCompare"></div></div>`;
+}
+function bindPremiumPanel(el,M,F,months){
+  const panel=el.querySelector('#premiumPanel');if(!panel)return;
+  const p=premiumPeriod(M,F),stored=LS.get('premiumEvaluationV1',{});
+  const saved=stored&&typeof stored==='object'?stored:{};
+  const defaults={monthlyFee:9990,periodPremium:!p.error&&(Math.abs(p.subscription-9990)<0.005)?9990:!p.error&&p.subscription===0?0:null,drop:10,extra:0,days:p.monthDays||31};
+  const key=p.error?null:M.pk+'|'+p.from+'|'+p.to;
+  const draft=S.ui.premiumEvaluationDraft||={forecasts:{},pairs:{},before:saved.before||'',after:saved.after||''};
+  const forecasts=draft.forecasts,pairs=draft.pairs;
+  const value=e=>e.value.trim()===''?null:Number(e.value);
+  const fields={monthlyFee:'#premiumFee',periodPremium:'#premiumActual',days:'#premiumDays',drop:'#premiumDrop',extra:'#premiumExtra'};
+  const money=x=>Number.isFinite(x)?rub(x,2):'—',number=x=>Number.isFinite(x)?x.toLocaleString('ru-RU',{maximumFractionDigits:2}):'—',percent=x=>Number.isFinite(x)?number(x)+'%':'—';
+  const gain=x=>`<b class="${x>=0?'pos':'neg'}">${money(x)}</b>`;
+  const inputData=()=>Object.fromEntries(Object.entries(fields).map(([k,id])=>[k,value(panel.querySelector(id))]));
+  function renderForecast(){
+    if(p.error)return;
+    const v=inputData();forecasts[key]=v;
+    const r=calculatePremiumForecast(p,v),out=panel.querySelector('#premiumResult');
+    if(r.error){out.innerHTML=`<p class="warn">${esc(r.error)}</p>`;return;}
+    const metric=(l,x)=>`<div><div class="small muted">${l}</div><b style="font-size:20px">${x}</b></div>`;
+    const threshold=r.threshold===null?'Не определён':percent(r.threshold);
+    const rows=[...new Set([0,10,20,25,30,v.drop])].sort((a,b)=>a-b).map(drop=>{
+      const z=calculatePremiumForecast(p,{...v,drop});
+      return `<tr><td>${percent(drop)}</td><td class="num">${money(z.withPremium)}</td><td class="num">${money(z.without)}</td><td class="num">${gain(z.delta)}</td></tr>`;
+    }).join('');
+    out.innerHTML=`<div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-top:16px">${metric('Прибыль до Premium за период',money(r.before))}${metric('Прибыль на чистую реализованную единицу до Premium',money(r.per))}${metric('Прогноз с Premium',money(r.withPremium))}${metric('Прогноз без Premium',money(r.without))}${metric('Разница без Premium',gain(r.delta))}${metric('Предельное падение продаж без Premium',threshold)}${metric('Доп. единиц для окупаемости Premium',r.units===null?'Не определено':number(r.units))}</div>
+    ${r.contribution<=0?'<p class="warn">Маржинальный результат до Premium неположительный: порог окупаемости по дополнительным единицам неприменим.</p>':r.save<0?'<p class="warn">Дополнительные расходы без Premium выше экономии на подписке: при том же объёме отмена не даёт экономии.</p>':''}
+    <div class="tbl"><table><thead><tr><th>Падение продаж без Premium</th><th>С Premium</th><th>Без Premium</th><th>Разница</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  if(!p.error){
+    const v={...defaults,...saved.forecasts?.[key],...forecasts[key]};
+    for(const [k,id] of Object.entries(fields)){const e=panel.querySelector(id);e.value=v[k]??'';e.addEventListener('input',renderForecast);}
+    renderForecast();
+  }
+  const bs=panel.querySelector('#premiumBefore'),as=panel.querySelector('#premiumAfter');
+  if(months.some(m=>m.k===draft.before))bs.value=draft.before;
+  if(months.some(m=>m.k===draft.after))as.value=draft.after;
+  const manual=[...panel.querySelectorAll('[data-premium-metric]')];
+  const metricKey=field=>field.startsWith('before-')?(bs.value?'before|'+bs.value:null):(as.value?'after|'+as.value:null);
+  function getManual(){return Object.fromEntries(manual.map(e=>[e.dataset.premiumMetric,value(e)]));}
+  function loadManual(){
+    for(const e of manual){const f=e.dataset.premiumMetric,k=metricKey(f),v=k?(pairs[k]||saved.pairs?.[k]||{}):{};e.value=v[f]??'';e.disabled=!k;}
+  }
+  function rememberManual(v){for(const [f,x] of Object.entries(v)){const k=metricKey(f);if(k)(pairs[k]||={...(saved.pairs?.[k]||{})})[f]=x;}}
+  function renderCompare(){
+    draft.before=bs.value;draft.after=as.value;
+    const out=panel.querySelector('#premiumCompare'),v=getManual();rememberManual(v);
+    if(!bs.value||!as.value){out.innerHTML='<p class="muted">Выберите оба периода. До отключения можно выбрать первый месяц и сохранить его показатели: они не потеряются при выборе второго месяца.</p>';return;}
+    if(bs.value>=as.value){out.innerHTML='<p class="warn">Период после должен быть позже периода до.</p>';return;}
+    const bm=months.find(m=>m.k===bs.value),am=months.find(m=>m.k===as.value);
+    const b=premiumPeriod(bm.M,bm.F),a=premiumPeriod(am.M,am.F);
+    if(b.error||a.error){out.innerHTML=`<p class="warn">Неполное сравнение: ${esc(b.error||a.error)}</p>`;return;}
+    const valid=k=>Number.isInteger(v[k])&&v[k]>=0?v[k]:null;
+    const conversion=k=>valid(k+'-visits')>0&&valid(k+'-orders')!==null?valid(k+'-orders')/valid(k+'-visits')*100:null;
+    const perday=(x,d)=>x===null?null:x/d;
+    const rows=[['Реализовано за вычетом возвратов, шт/день',b.q/b.days,a.q/a.days,number],['Доход, ₽/день',b.income/b.days,a.income/a.days,money],['Расход рекламы, ₽/день',b.ads/b.days,a.ads/a.days,money],['Прибыль после подписок, ₽/день',b.profit/b.days,a.profit/a.days,money],['Списания всех подписок за период, ₽',b.subscription,a.subscription,money],['Показы магазина/день (вручную)',perday(valid('before-impressions'),b.days),perday(valid('after-impressions'),a.days),number],['Посещения/день (вручную)',perday(valid('before-visits'),b.days),perday(valid('after-visits'),a.days),number],['Заказы/день (вручную)',perday(valid('before-orders'),b.days),perday(valid('after-orders'),a.days),number],['Заказы / посещения, % (вручную)',conversion('before'),conversion('after'),percent]];
+    const table=rows.map(([l,x,y,fmt])=>`<tr><td>${l}</td><td class="num">${fmt(x)}</td><td class="num">${fmt(y)}</td><td class="num">${x===null||y===null?'—':fmt(y-x)}</td></tr>`).join('');
+    const raw=LS.get('priceObservations',[]),names=new Map([...bm.M.skus,...am.M.skus].map(s=>[String(s.sku),s.name||String(s.sku)]));
+    const positions=premiumPositionCompare(Array.isArray(raw)?raw:[],b,a,names);
+    const posRows=positions.map(r=>`<tr><td>${esc(r.name)}<div class="small muted">SKU ${esc(r.sku)}</div></td><td>${r.b?number(r.b.position)+' · '+esc(r.b.day):'—'}</td><td>${r.a?number(r.a.position)+' · '+esc(r.a.day):'—'}</td><td>${r.diff===null?'—':(r.diff>0?'+':'')+number(r.diff)}</td></tr>`).join('');
+    out.innerHTML=`<p class="small muted">До: ${esc(b.from)}–${esc(b.to)} (${b.days} дней), после: ${esc(a.from)}–${esc(a.to)} (${a.days} дней). ${b.audit||a.audit?'Есть несверенные начисления. ':''}Изменения могут быть вызваны сезонностью, ассортиментом, рекламой, ценами, остатками или задержкой реализации, а не самой подпиской.</p><div class="tbl"><table><thead><tr><th>Показатель</th><th>До</th><th>После</th><th>Разница</th></tr></thead><tbody>${table}</tbody></table></div><h3>Позиции в поиске</h3><div class="tbl"><table><thead><tr><th>Товар</th><th>До (позиция и дата)</th><th>После (позиция и дата)</th><th>Изменение</th></tr></thead><tbody>${posRows||'<tr><td colspan="4">Нет сохранённых наблюдений в этих периодах.</td></tr>'}</tbody></table></div>`;
+  }
+  for(const e of [bs,as])e.addEventListener('change',()=>{loadManual();renderCompare();});
+  for(const e of manual)e.addEventListener('input',renderCompare);
+  loadManual();renderCompare();
+  panel.querySelector('#premiumSave').addEventListener('click',()=>{
+    // Незавершённый прогноз допустимо сохранить как черновик; результат останется заблокирован до заполнения полей.
+    const v=getManual();if(Object.values(v).some(x=>x!==null&&(!Number.isInteger(x)||x<0)))return toast('Показатели воронки должны быть целыми неотрицательными числами.','err');
+    if(LS.set('premiumEvaluationV1',{forecasts:{...saved.forecasts,...forecasts},pairs:{...saved.pairs,...pairs},before:bs.value,after:as.value}))toast('Параметры и наблюдения сохранены в браузере','ok');
+  });
+}
 function renderFinance() {
   const M = S.model, el = $('#tab-finance'), set = S.settings;
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
@@ -2202,7 +2327,8 @@ function renderFinance() {
       <button class="btn small" id="ocAdd" style="margin-top:10px">Добавить расход</button></div></div>
     <p class="small muted" style="margin-top:12px">Ozon перечисляет деньги с задержкой, а закупка нужна заранее — держите запас. Из-за округления до кратного ${num(set.minLot)} шт товара часто хватает дольше, чем на ${set.supplyDays} дн., поэтому по таким товарам следующая закупка понадобится реже (см. «Запаса хватит, дн.»).</p></div>`;
 
-  el.innerHTML = `<div class="stack">${moneyPanel}${monthlyAuditPanel(M)}${closingPanel(M)}${byMonth}${budget}${buy}${taxes}</div>`;
+  el.innerHTML = `<div class="stack">${moneyPanel}${premiumPanel(M,F,months)}${monthlyAuditPanel(M)}${closingPanel(M)}${byMonth}${budget}${buy}${taxes}</div>`;
+  bindPremiumPanel(el,M,F,months);
 }
 
 /* =====================================================================
