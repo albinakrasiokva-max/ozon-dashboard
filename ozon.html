@@ -977,6 +977,35 @@ function compareReclassify(a,adv){
   if(!centsEqual(cpc,a.cpc)||!centsEqual(cpo,a.cpo+a.otherAds)||!centsEqual(sum(adv.campaigns,c=>c.spend),a.spend))return a;
   return {...a,cpo,otherAds:0,adsReconciled:true};
 }
+// Keep audited Excel income, quantities, tax basis and dates. Transfer only
+// the full, independently reconciled API advertising allocation once.
+function compareAuditAllocation(raw,enriched,excel){
+  const result={...excel,source:'verifiedExcel',auditNet:raw.net};
+  if(!(enriched?.ozzAllocated>0||enriched?.cpcAllocated>0))return result;
+  const fail=()=>({...result,auditAllocationPending:true});
+  const cnt=n=>typeof n==='number'&&Number.isFinite(n)?Math.round(n*100):NaN;
+  const eq=(a,b)=>cnt(a)===cnt(b);
+  if(!sameComparePeriod(raw.period,enriched.period)||!eq(raw.total,enriched.total)||!eq(raw.spend,enriched.spend)||
+    !Array.isArray(raw.campaigns)||!Array.isArray(enriched.campaigns)||!Array.isArray(excel.campaigns)||
+    raw.campaigns.some(c=>c.id)||enriched.campaigns.length||
+    [...raw.campaigns,...excel.campaigns].some(c=>!Number.isFinite(c.spend)||c.spend<0))return fail();
+  const sumCents=rows=>rows.reduce((a,c)=>a+cnt(c.spend),0);
+  const moved=cnt(enriched.cpcAllocated??0)+cnt(enriched.ozzAllocated??0);
+  if(!(moved>0)||sumCents(raw.campaigns)!==moved||sumCents(excel.campaigns)!==moved||
+     !['cpc','cpo','otherAds'].every(k=>eq(enriched[k],excel[k])))return fail();
+  const items={};let totalMoved=0;
+  for(const sku of new Set([...Object.keys(raw.items),...Object.keys(excel.items),...Object.keys(enriched.items)])){
+    const a=raw.items[sku], e=excel.items[sku], b=enriched.items[sku];
+    if(!eq(a?.total??0,e?.total??0)||!eq(a?.ads??0,e?.ads??0))return fail();
+    const delta=cnt(b?.ads??0)-cnt(a?.ads??0);
+    if(!Number.isSafeInteger(delta)||delta<0||cnt(a?.total??0)-cnt(b?.total??0)!==delta)return fail();
+    totalMoved+=delta;
+    items[sku]={...(e||{sku:Number(sku),name:b?.name||'',net:0,sold:0,returned:0,total:0,ads:0}),
+      total:(cnt(e?.total??0)-delta)/100,ads:(cnt(e?.ads??0)+delta)/100};
+  }
+  if(totalMoved!==moved)return fail();
+  return {...result,items,campaigns:[],cpcAllocated:enriched.cpcAllocated,ozzAllocated:enriched.ozzAllocated,adsReconciled:enriched.adsReconciled};
+}
 function compareApiSets(windows,keys,audits={}){
 
   return keys.map(key=>{
@@ -986,7 +1015,7 @@ function compareApiSets(windows,keys,audits={}){
     let finance=compareReclassify(w.ozzFinance||raw,w.ads);
     if(candidate){
       const error=compareFinanceCheck(raw,candidate.data);
-      if(!error)finance={...candidate.data,source:'verifiedExcel',auditNet:raw.net};
+      if(!error)finance=compareAuditAllocation(raw,finance,candidate.data);
       else finance={...finance,auditError:error};
     }
     return {finance:{data:finance,fileName:finance.source==='verifiedExcel'?'Excel (сверка с API)':'Seller API'},ads:{data:w.ads,fileName:'Performance API'},...(w.ozz?{ozz:w.ozz}:{}),funnel:{data:w.funnel,fileName:'Seller Analytics API'}};
@@ -1143,7 +1172,7 @@ function compareWindow(set, costOf, taxRate) {
     skuAds[sku]=compareAdBreakdown(adv.campaigns.filter(c=>+c.sku===sku));
   }
   const adStats={clicks:sum(adv.campaigns,c=>c.clicks),impr:sum(adv.campaigns,c=>c.impr),orders:sum(adv.campaigns,c=>c.orders),sales:sum(adv.campaigns,c=>c.sales)};
-  return {ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,cpcAllocated:a.cpcAllocated,source:a.source||'manual',auditError:a.auditError,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
+  return {ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,cpcAllocated:a.cpcAllocated,source:a.source||'manual',auditError:a.auditError,auditAllocationPending:a.auditAllocationPending,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
 }
 
 </script>
@@ -2693,10 +2722,11 @@ function renderCompare() {
     let notes=[];
     if(compareMode==='api')notes.push('Предварительные начисления API: отдельные выкупы маркетплейсом не включены, даты исходных заказов и часть воронки недоступны. Комиссии и расходы рассчитаны по операциям; итог не заменяет сверку с закрывающими документами. Performance может не отражать весь расход ОЗЗ.');
     if(compareMode==='api'&&[a,b].some(x=>x.source!=='verifiedExcel'))notes.push('Без сверки Excel доход, количество продаж/возвратов и налоговый резерв предварительные: API и отчёт по начислениям могут по-разному классифицировать скидки и корректировки.');
+    if([a,b].some(x=>x.auditAllocationPending))notes.push('Excel подтверждён, но полного совпадения условий переноса рекламы по SKU нет: оставлено исходное распределение Excel.');
     if([a,b].some(x=>x.cpcAllocated>0))notes.push('Оплата за клик: сверенные расходы перенесены из общего расхода в SKU, итог по магазину не изменился.');
     if([a,b].some(x=>x.ozzAllocated>0))notes.push('ОЗЗ «Все товары»: сверенные расходы перенесены из общего расхода в SKU, итог по магазину не изменился.');
     if([a,b].some(x=>x.ozz&&x.ozz.total>0&&!x.ozz.verified))notes.push('Два отчёта ОЗЗ не сошлись или данные неполные — распределение не выполнено.');
-    if([a,b].some(x=>x.ozz?.verified&&x.ozz.total>0&&!x.ozzAllocated))notes.push('Суммы двух отчётов ОЗЗ совпали, но отдельная финансовая сумма ещё не подтверждена: расходы остаются общими.');
+    if([a,b].some(x=>x.ozz?.verified&&x.ozz.total>0&&!x.ozzAllocated&&!x.auditAllocationPending))notes.push('Суммы двух отчётов ОЗЗ совпали, но отдельная финансовая сумма ещё не подтверждена: расходы остаются общими.');
     if([a,b].some(x=>x.ozz?.daily&&x.ozz.daily.daysReturned<x.ozz.daily.daysRequested))notes.push('Ежедневная сводка ОЗЗ содержит не все календарные дни; показаны суммы только по строкам, возвращённым Ozon.');
     if(compareMode==='api'&&[a,b].some(x=>!x.ozz))notes.push('Детальный отчёт ОЗЗ пока недоступен для одного или обоих периодов.');
     if([a,b].some(x=>x.adsReconciled))notes.push('Неуточнённое продвижение отнесено к оплате за заказ по совпадающим расходам двух API; итог рекламы не изменился.');
