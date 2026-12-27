@@ -348,3 +348,28 @@ test('сравнение SKU: аналитика CPC и ОЗЗ без распр
  assert.equal(data.absent.cpc,null);
  assert.equal(data.absent.drr,null);
 });
+
+test('сверенная реклама API сохраняется вместе с налоговой базой, количеством и датами Excel',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const result=vm.runInContext(`
+    const p={from:'2026-01-01',to:'2026-01-03'};
+    const raw={period:p,source:'api',total:800,net:400,sold:1,cpc:20,cpo:0,otherAds:30,spend:50,campaigns:[{id:'',spend:50}],items:{12345:{sku:12345,total:850,ads:0,net:400,sold:1,returned:0}}};
+    const e={...raw,net:650,sold:2,returned:0,prior:1,unknownDate:0,cpo:30,otherAds:0,campaigns:[{id:'101',spend:20},{id:'102',spend:30}],items:{12345:{...raw.items[12345],net:650,sold:2}}};
+    const enriched={...raw,cpo:30,otherAds:0,cpcAllocated:20,ozzAllocated:30,campaigns:[],items:{12345:{...raw.items[12345],total:800,ads:50}}};
+    const ads={period:p,campaigns:[{tool:'Оплата за клик',sku:12345,camp:'101',spend:20},{tool:'Оплата за заказ',sku:0,camp:'102',spend:30}]};
+    const funnel={period:p,total:{orders:3},items:{}};
+    const w={key:'a',finance:raw,ozzFinance:enriched,ads,funnel};
+    const audits={[compareAuditKey(p)]:{data:e}};
+    const verified=compareApiSets([w],['a'],audits)[0];
+    ({verified:compareWindow(verified,()=>80,6),original:e.items[12345].total,originalShared:e.campaigns.length,
+      partial:compareAuditAllocation(raw,{...enriched,campaigns:[{id:'',spend:1}]},e).auditAllocationPending,
+      wrong:compareAuditAllocation(raw,enriched,{...e,campaigns:[{id:'101',spend:49.99}]}).auditAllocationPending,
+      already:compareAuditAllocation(raw,enriched,{...e,items:{12345:{...e.items[12345],ads:20}}}).auditAllocationPending})
+  `,ctx);
+  const v=result.verified;
+  assert.equal(v.source,'verifiedExcel');assert.equal(v.net,650);assert.equal(v.sold,2);assert.equal(v.prior,1);assert.equal(v.tax,39);
+  assert.equal(v.total,800);assert.equal(v.spend,50);assert.equal(v.shared,0);assert.equal(v.profit,601);
+  assert.equal(v.cpcAllocated,20);assert.equal(v.ozzAllocated,30);assert.equal(v.rows[12345].ads,50);assert.equal(v.rows[12345].total,800);assert.equal(v.rows[12345].profit,601);
+  assert.equal(result.original,850);assert.equal(result.originalShared,2);assert.equal(result.partial,true);assert.equal(result.wrong,true);assert.equal(result.already,true);
+});
