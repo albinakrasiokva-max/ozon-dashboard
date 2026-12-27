@@ -41,7 +41,7 @@ test('расхождение сравнения двух отчётов, нет 
   const a=accrualsDataset(ops,p);
   const copy=structuredClone(products);copy.rows[0].expense='41,86';
   assert.equal(allocateOzzAccruals(a,periodOzz(cache(orders,copy),p),legacy),a);
-  copy.rows.pop();assert.equal(periodOzz(cache(orders,copy),p).verified,false);
+  copy.rows.shift();assert.equal(periodOzz(cache(orders,copy),p).verified,false);
   const o=structuredClone(orders);o.rows[0].adv_sku=sku2;assert.equal(periodOzz(cache(o),p).verified,false);
   assert.equal(allocateOzzAccruals(a,summary(),[{...legacy[0],spend:41}]),a);
   assert.equal(allocateOzzAccruals(a,summary(),[{...legacy[0],sku:Number(sku1)}]),a);
@@ -70,4 +70,26 @@ test('выгрузка загружает именно оба JSON отчёта,
     return {reports:[{ok:true},{ok:true}]};
   },fetchImpl:(()=>{let i=0;return async()=>new Response(JSON.stringify([orders,products][i++]),{status:200});})()});
   assert.equal(JSON.stringify(res).includes('not stored'),false);
+});
+
+test('смешанные общие списания CPC и ОЗЗ: переносим только доказанную сумму ОЗЗ',()=>{
+  const combined=[...ops,{type:'NON_ITEM',operation_type_name:'Оплата за клик',amount:-17.23,items:[]}];
+  const a=accrualsDataset(combined,p), b=allocateOzzAccruals(a,summary(),legacy);
+  assert.equal(a.data.adsOther,59.08);assert.equal(b.data.adsOther,17.23);
+  assert.equal(b.data.ozzAllocated,41.85);assert.equal(allocateOzzAccruals(b,summary(),legacy),b);
+  const f=comparisonFinance(combined,p), g=allocateOzzComparison(f,summary(),legacy);
+  assert.equal(f.spend,59.08);assert.equal(g.spend,59.08);assert.equal(f.total,g.total);
+  assert.equal(g.cpc,17.23);assert.equal(g.cpo,41.85);assert.equal(g.otherAds,0);
+  assert.deepEqual(g.campaigns,[{id:'',spend:17.23}]);assert.equal(g.items[sku1].ads,21);
+  assert.equal(allocateOzzComparison(g,summary(),legacy),g);
+  const notShared=structuredClone(f);delete notShared.sharedAdsByType;
+  assert.equal(allocateOzzComparison(notShared,summary(),legacy),notShared);
+  const notSharedMonth=structuredClone(a);delete notSharedMonth.data.adsOtherByType;
+  assert.equal(allocateOzzAccruals(notSharedMonth,summary(),legacy),notSharedMonth);
+});
+test('отсутствие дневной строки без заказов не мешает сверке сумм, но отмечается неполное покрытие',()=>{
+  const pr={rows:products.rows.slice(0,1)};
+  const v=periodOzz(cache(orders,pr),p);
+  assert.equal(v.verified,true);assert.equal(v.daily.daysReturned,1);assert.equal(v.daily.daysRequested,5);
+  assert.equal(v.total,41.85);
 });
