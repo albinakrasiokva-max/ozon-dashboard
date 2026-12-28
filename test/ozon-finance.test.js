@@ -663,3 +663,45 @@ test('избыток и нулевой спрос отличаются от от
   const stock=stockDataset([{sku:1,free_to_sell_amount:160,reserved_amount:0,promised_amount:0},{sku:2,free_to_sell_amount:10,reserved_amount:0,promised_amount:0}],{1:56},day);
   const {M,P}=model([stock]);assert.equal(M.byId[1].stock.status,'excess');assert.equal(M.byId[1].stock.excess,40);assert.equal(M.byId[2].stock.status,'nosales');assert.equal(P.qty,0);
 });
+
+test('диагностика расхождений: не подменяет начисления, неизвестные типы не равны нулю',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const r=vm.runInContext(`(()=>{
+    const period={from:'2026-12-21',to:'2026-12-25'};
+    const a={period,total:1000,spend:300,cpc:100,cpo:0,otherAds:200,
+      byType:{'NON_ITEM → Оплата за клик':-100,'ITEM → Обработка':1100},
+      items:{1:{total:1100}}};
+    const e={period,total:1100,cpc:100,cpo:150,otherAds:0,
+      byType:{'оплата за клик':-100,'реализация':1200},items:{1:{total:1200},2:{total:0}}};
+    const d=financeDiagnostics(a,e);
+    const w=compareApiSets([{key:'a',finance:a,ads:{campaigns:[]}}],['a'],{[compareAuditKey(period)]:{data:e}})[0];
+    return {d,raw:w.finance.data,html:auditDiagnosticsPanel(d)};
+  })()`,ctx);
+  assert.equal(r.raw.total,1000);
+  assert.match(r.raw.auditError,/не совпадает/);
+  assert.equal(r.d.totals[0].excel,1100);
+  assert.equal(r.d.types.find(x=>x.name==='реализация').api,null);
+  assert.equal(r.d.types.find(x=>x.name==='оплата за клик').api,-100);
+  assert.equal(r.d.skuRows.find(x=>x.name.startsWith('2')).api,null);
+  assert.match(r.html,/API − Excel/);
+  assert.match(r.html,/—/);
+});
+
+test('месячная диагностика показывает удержания при отклонении сверки без изменения API',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const r=vm.runInContext(`(()=>{
+    const period={from:'2026-12-01',to:'2026-12-27'};
+    const a={period,source:'api',data:{items:{1:{fees:{logistics:15}}},unassigned:{logistics:5},byType:{'ITEM → Продажа':100},buyouts:[]}};
+    const e={period,data:{items:{1:{fees:{logistics:25}}},unassigned:{logistics:5},byType:{'Продажи → Выручка':110}}};
+    const check=monthAudit(a,e);
+    const d=financeDiagnostics(a.data,e.data,true);
+    return {reference:check.ds===a,verified:check.verified,d};
+  })()`,ctx);
+  assert.equal(r.reference,true);
+  assert.equal(r.verified,undefined);
+  assert.equal(r.d.totals.find(x=>x.name==='Логистика (расход)').api,20);
+  assert.equal(r.d.totals.find(x=>x.name==='Логистика (расход)').excel,30);
+  assert.equal(r.d.skuRows.find(x=>x.name==='1 · Логистика').excel,25);
+});
