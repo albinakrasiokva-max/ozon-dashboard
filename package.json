@@ -8,7 +8,7 @@
   "scripts": {
     "start": "node server.js",
     "bot": "node reviews-bot.js",
-    "test": "node --test test/calc.test.js test/docs.test.js test/decisions.test.js test/auth.test.js test/reviews.test.js test/ozon-finance.test.js test/ozon-ozz.test.js test/ozon-monitor.test.js test/ozon-sync-resilience.test.js test/db-backup.test.js",
+    "test": "node --test test/calc.test.js test/docs.test.js test/decisions.test.js test/auth.test.js test/reviews.test.js test/ozon-finance.test.js test/ozon-ozz.test.js test/ozon-monitor.test.js test/ozon-sync-resilience.test.js test/db-backup.test.js test/ozon-catalog.test.js",
     "check": "node test/report.js"
   },
   "engines": {
