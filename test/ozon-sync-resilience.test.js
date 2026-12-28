@@ -45,7 +45,7 @@ test('403 in both analytics queries: finance and fallback stocks still refresh; 
   assert.equal(raw.comparison.find(w=>w.key==='d7').finance.net,100);
   assert.equal(raw.comparison.find(w=>w.key==='d7').funnel,null);
   const stock=raw.reports.find(r=>r.type==='stock');
-  assert.equal(stock.data.items[1].available,8);assert.equal(stock.data.items[1].avgDaily,null);
+  assert.equal(stock.data.items[1].available,8);assert.equal(stock.data.items[1].inbound,null);assert.equal(stock.data.items[1].avgDaily,null);
   assert.equal(stock.data.hasVelocity,false);
   assert.equal(monitor.sources[0].state,'partial');assert.equal(monitor.orders,null);
   assert.equal(monitor.current.income,100);assert.equal(monitor.stockAvailable,1);assert.equal(monitor.low,null);
