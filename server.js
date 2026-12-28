@@ -95,6 +95,7 @@ function ozonReports() {
   return {
     comparison, windows, campaigns, config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
     backup: { ...backupStatus(), downloadAllowed: authEnabled() },
+    catalog: seller.on ? db.raw.ozon?.catalog || null : null,
     seller: { on: seller.on, at: seller.at, error: seller.error },
     perf: { on: perf.on, at: perf.at, error: perf.error, ozzError: Object.values(ozz||{}).findLast(x=>x.error)?.error||null },
     // Реклама из начислений нужна, только если за этот месяц нет данных Ozon Performance

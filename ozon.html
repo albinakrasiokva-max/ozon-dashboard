@@ -1542,7 +1542,12 @@ function buildModel(pk) {
   // Компенсации и выкупы без товара — доход, делим на товары пропорционально выручке
   M.sharedIncome = sum(acc, d => (d.data.income?.compensation || 0) + (d.data.income?.buyout || 0));
   for (const s of all) {
+    // Название и артикул — по точному SKU из справочника; ручная категория сохраняет приоритет.
+    // Сопоставление себестоимости по исходным отчётам уже выполнено выше, не меняем его.
+    const card = S.api?.catalog?.items?.[s.sku];
+    if(card?.name){s.name=card.name;if(card.article)s.article=card.article;}
     s.category = categoryOf(s);
+    if(!String(s.name||'').trim())s.name='SKU '+s.sku;
     if (totalNet > 0) s.comp += M.sharedIncome * Math.max(0, s.soldAmt - s.retAmt) / totalNet;
     // Выручка — как доходы в документах Ozon: реализация + выкупы маркетплейсом + компенсации, без баллов.
     // Баллы за скидки Ozon доплачивает за покупателя и в своих актах вычитает из вознаграждения —
@@ -3765,7 +3770,7 @@ async function loadFromApi({ quiet = true } = {}) {
     else taken.push(ds);
   }
   S.datasets = [...manual, ...taken];
-  S.api = { backup:j.backup||null, monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
+  S.api = { catalog:j.catalog||null, backup:j.backup||null, monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
   // Себестоимость, введённая в другом браузере, — если здесь её нет
   let pulled = false;
   for (const [sku, v] of Object.entries(j.config?.costs || {})) if (!S.costs[sku] && !S.datasets.some(d => d.data?.cost?.[sku] != null)) { S.costs[sku] = { v, ts: j.config.at }; pulled = true; }
@@ -3808,6 +3813,7 @@ function apiPanel() {
       ${line('Ozon Seller API', S.api.seller, 'Впишите OZON_CLIENT_ID и OZON_API_KEY в .env на сервере (роль ключа — Admin read only). Даёт продажи, возвраты, удержания Ozon и остатки.')}
       ${line('Ozon Performance API', S.api.perf, 'Реклама берётся из начислений кабинета продавца: расход по видам продвижения и по товарам (оплата за заказ), без показов и кликов. Чтобы были показы, клики и кампании, впишите OZON_PERF_CLIENT_ID и OZON_PERF_CLIENT_SECRET из performance.ozon.ru.')}
     </ul>
+    ${S.api.catalog ? `<p class="small" style="margin-top:10px"><b>Справочник товаров:</b> подтверждено названий ${esc(String(S.api.catalog.known))} из ${esc(String(S.api.catalog.total))} SKU.${S.api.catalog.lastOkAt?' Последний успешный запрос: '+esc(timeRu(S.api.catalog.lastOkAt))+'.':''} ${S.api.catalog.error?'<span class="warn">'+esc(S.api.catalog.error)+'</span>':S.api.catalog.known<S.api.catalog.total?' Для остальных сохранены данные отчётов или показан SKU.':''}</p>` : ''}
     ${S.api.skipped.length ? `<p class="small warn" style="margin-top:10px">Вместо данных API используются загруженные файлы:<br>${S.api.skipped.map(esc).join('<br>')}<br>Удалите файл, чтобы данные за этот месяц шли из API.</p>` : ''}</div>`;
 }
 document.addEventListener('click', e => { if (e.target.id === 'apiBtn') refreshFromOzon(); });
