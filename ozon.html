@@ -1406,7 +1406,7 @@ function newSku(sku) {
   };
 }
 
-function buildModel(pk) {
+function buildModel(pk, costRecords = null) {
   const M = { pk, skus: [], byId: {}, notes: [] };
   const real = datasetsFor('realization', pk), ads = datasetsFor('ads', pk), sources = datasetsFor('accruals', pk);
   const docs=S.datasets.filter(d=>closingTypes.includes(d.type));
@@ -1532,7 +1532,7 @@ function buildModel(pk) {
   for (const it of Object.values(stockItems)) { const s = get(it.sku); s.name ||= it.name; s.article ||= it.article; }
   for (const it of Object.values(priceItems)) { const s = get(it.sku); s.name ||= it.name; s.article ||= it.article; }
 
-  const rc = reportCosts(), R = S.settings.rates;
+  const rc = costRecords || reportCosts(), R = S.settings.rates;
   const taxRate = ok(R.tax) ? R.tax / 100 : null;
   M.taxSet = taxRate != null; M.ratesSet = !!R.configured;
   const all = Object.values(M.byId);
@@ -2024,53 +2024,108 @@ function renderOverview() {
    Факт берётся из отчётов, пересекающихся с месяцем плана. Темп: сравниваем
    факт с ожидаемой долей плана на дату последних данных.
    ===================================================================== */
+// Проверяем непрерывность покрытия точными интервалами: никаких пропорциональных
+// вычитаний текущего дня из агрегированного месячного отчёта.
+function completedPlanCoverage(sources,key,to){
+  if(!to||to<monthStart(key)||!sources.length)return false;
+  const periods=sources.map(x=>x.period).sort((a,b)=>String(a?.from).localeCompare(String(b?.from)));
+  let next=monthStart(key);
+  for(const p of periods){
+    if(!p||p.from!==next||p.to<p.from||p.to>to||!/^\d{4}-\d{2}-\d{2}$/.test(p.to))return false;
+    next=addDays(p.to,1);
+  }
+  return next===addDays(to,1);
+}
+function monthlyPlanBasis(key,full,today=stockToday()){
+  const current=today.slice(0,7);
+  if(key>current)return {reason:'Месяц ещё не начался.'};
+  const to=key===current?addDays(today,-1):monthEnd(key);
+  if(to<monthStart(key))return {reason:'В этом месяце ещё нет завершённых дней.'};
+  const sources=datasetsFor('accruals',key);
+  // Excel сохраняет приоритет; не подменяем ручной отчёт данными API.
+  if(completedPlanCoverage(sources,key,to)&&sources.every(d=>d.source!=='api'||(key!==current&&Number.isFinite(Date.parse(d.loadedAt))&&new Date(Date.parse(d.loadedAt)+10800000).toISOString().slice(0,10)>d.period.to))){
+    return {model:full,from:monthStart(key),to,days:daysIncl(monthStart(key),to),source:'отчёт по начислениям'};
+  }
+  if(key===current&&!sources.some(d=>d.source!=='api')){
+    const ds=S.api?.forecast?.dataset;
+    if(ds?.type==='accruals'&&ds.source==='api'&&completedPlanCoverage([ds],key,to)){
+      const saved=S.datasets, costs=reportCosts();
+      try {
+        S.datasets=[ds,...saved.filter(d=>!d.period)];
+        return {model:buildModel(key,costs),from:monthStart(key),to,days:daysIncl(monthStart(key),to),source:'отдельный API-срез',buyoutsAt:S.api.forecast.buyoutsAt};
+      } finally { S.datasets=saved; }
+    }
+  }
+  return {reason:key===current?(sources.some(d=>d.source!=='api')?'Нужен Excel с 1-го числа по вчера включительно без пересечений.':S.api?.forecast?.reason||'Ожидаем точный срез начислений по вчера включительно.'):'Нужны начисления за весь календарный месяц без пропусков и пересечений.'};
+}
+function monthlyProjection(b,dim){
+  if(!b?.model||!Number.isInteger(b.days)||b.days<1||b.days>dim)return null;
+  const M=b.model,T=M.totals,daysLeft=dim-b.days;
+  if(!Number.isFinite(T.net)||!Number.isFinite(T.netQty))return null;
+  const profit=M.taxSet&&M.have.acc&&M.adSource==='финансовые начисления'&&!T.partial&&Number.isFinite(T.profit)?T.profit:null;
+  const sub=M.adsSubscription;
+  // Подписка уже списана за месяц: не умножаем её на число оставшихся дней.
+  // Остальные удельные расходы условно пропорциональны дням.
+  const perDay=T.net/b.days;
+  return {daysLeft,perDay,revenue:T.net+perDay*daysLeft,qty:T.netQty+T.netQty/b.days*daysLeft,
+    profit:profit!=null&&Number.isFinite(sub)?profit+(profit+sub)/b.days*daysLeft:null,
+    actualProfit:profit};
+}
 function renderPlan() {
-  const el = $('#tab-plan'), P = S.plan, key = P.month || todayISO().slice(0, 7);
-  const PM = buildModel(key);
-  const T = PM.totals, dim = daysInMonth(key);
-  const cov = PM.have.sales ? PM.range : null;
-  const today = todayISO(), tKey = today.slice(0, 7);
-  const elapsedToday = key < tKey ? 1 : key > tKey ? 0 : (+today.slice(8, 10)) / dim;
-  const dataEndDay = cov ? +cov.to.slice(8, 10) : 0;
-  const expectedAtData = cov ? dataEndDay / dim : 0;
-  const avgPrice = T.netQty > 0 ? T.net / T.netQty : (S.model.totals.netQty > 0 ? S.model.totals.net / S.model.totals.netQty : null);
-  const latestKey = periodKeys().filter(k => datasetsFor('realization', k).length || datasetsFor('accruals', k).some(d => d.data.hasSales)).pop();
+  const el = $('#tab-plan'), P = S.plan, today=stockToday(), key = P.month || today.slice(0, 7);
+  const full=buildModel(key), basis=monthlyPlanBasis(key,full,today), PM=basis.model||full;
+  const T=PM.totals, dim=daysInMonth(key), projection=monthlyProjection(basis,dim);
+  const cov=basis.model?basis:PM.have.sales?PM.range:null;
+  const expectedAtData=projection?basis.days/dim:0;
+  const avgPrice=T.netQty>0?T.net/T.netQty:null;
+  const planQty=ok(P.revenue)&&P.revenue>0&&avgPrice>0?P.revenue/avgPrice:null;
+  const latestKey=periodKeys().filter(k=>datasetsFor('realization',k).length||datasetsFor('accruals',k).some(d=>d.data.hasSales)).pop();
   const statusOf = r => r >= 0.97 ? ['pos', 'идёте по графику'] : r >= 0.85 ? ['warn', 'немного отстаёте'] : ['neg', 'сильно отстаёте'];
-  function bar(label, fact, plan, fmt, note = '') {
-    if (!ok(plan) || plan <= 0) return `<div class="panel"><h3>${label}</h3>${stub('План не задан.')}</div>`;
-    if (fact == null) return `<div class="panel"><h3>${label}</h3>${stub(note || 'Нет факта за этот месяц.')}</div>`;
-    const done = fact / plan, exp = expectedAtData, [cls, txt] = exp > 0 ? statusOf(done / exp) : ['gray', 'нет данных'];
+  const clamp=v=>Math.max(0,Math.min(100,v*100));
+  function bar(label,fact,plan,fmt,note=''){
+    if(!ok(plan)||plan<=0)return `<div class="panel"><h3>${label}</h3>${stub('Положительный план не задан.')}</div>`;
+    if(!Number.isFinite(fact))return `<div class="panel"><h3>${label}</h3>${stub(note||'Нет полного факта за этот месяц.')}</div>`;
+    const done=fact/plan, [cls,txt]=expectedAtData>0?statusOf(done/expectedAtData):['gray','темп не рассчитан'];
     return `<div class="panel"><div class="panel-head"><h3>${label}</h3><span class="pill ${cls}">${txt}</span></div>
-      <div class="bigpair"><div><div class="small muted">Факт</div><div class="v">${fmt(fact)}</div></div><div><div class="small muted">План</div><div class="v muted">${fmt(plan)}</div></div></div>
-      <div class="pbar" aria-label="Выполнено ${pct(done, 0)}"><div class="fill" style="width:${Math.min(100, done * 100)}%;background:var(--${cls === 'gray' ? 'accent' : cls})"></div>
-        <div class="mark" style="left:${Math.min(100, expectedAtData * 100)}%" data-l="ожидается ${pct(expectedAtData, 0)}"></div>
-        ${Math.abs(elapsedToday - expectedAtData) > 0.02 && elapsedToday > 0 && elapsedToday < 1 ? `<div class="mark" style="left:${elapsedToday * 100}%;opacity:.35" data-l=""></div>` : ''}</div>
-      <p class="small muted">Выполнено ${pct(done, 0)} плана. На ${cov ? isoToRu(cov.to) + ' (последние данные)' : '—'} по равномерному темпу ожидалось ${pct(expectedAtData, 0)}.${note ? ' ' + note : ''}</p></div>`;
+      <div class="bigpair"><div><div class="small muted">Факт по отчёту</div><div class="v">${fmt(fact)}</div></div><div><div class="small muted">План</div><div class="v muted">${fmt(plan)}</div></div></div>
+      <div class="pbar" aria-label="Выполнено ${pct(done,0)}"><div class="fill" style="width:${clamp(done)}%;background:var(--${cls==='gray'?'accent':cls})"></div>
+        ${projection?`<div class="mark" style="left:${clamp(expectedAtData)}%" data-l="ожидается ${pct(expectedAtData,0)}"></div>`:''}</div>
+      <p class="small muted">Выполнено ${pct(done,0)} плана. ${cov?'Данные по '+isoToRu(cov.to)+'.':''} ${projection?'По равномерному темпу ожидалось '+pct(expectedAtData,0)+'.':''} ${note}</p></div>`;
   }
   let body;
-  if (!PM.have.sales) {
-    body = stub(`За <b>${monthLabel(key).toLowerCase()}</b> нет отчёта по начислениям или о реализации, поэтому выполнение плана не считается — это не значит, что факт нулевой.
-      ${periodKeys().length ? `Загружены данные за: ${periodKeys().map(k => monthLabel(k).toLowerCase()).join(', ')}.` : ''}
-      ${latestKey && latestKey !== key ? `<br><br><button class="btn small" data-plan-month="${latestKey}">Посмотреть план-факт за ${monthLabel(latestKey).toLowerCase()}</button>` : ''}`);
-  } else {
-    const daysLeft = dim - dataEndDay;
-    const perDay = T.net / cov.days;
-    const need = ok(P.revenue) && daysLeft > 0 ? Math.max(0, P.revenue - T.net) / daysLeft : null;
-    const planQty = ok(P.revenue) && avgPrice ? P.revenue / avgPrice : null;
-    body = `<div class="grid3">
-      ${bar('Выручка', T.net, P.revenue, rub)}
-      ${bar('Чистая прибыль', T.profit, P.profit, rub, T.profit != null && T.knownNet < T.net - 1 ? `Прибыль посчитана по ${pct(T.knownNet / T.net, 0)} выручки.` : T.profit == null ? 'Прибыль не считается: нет себестоимости или удержаний.' : '')}
-      ${bar('Продажи, шт', T.netQty, planQty, v => num(v) + ' шт', planQty ? `План в штуках = план выручки ÷ средняя цена продажи ${rub(avgPrice)}.` : '')}
+  if(!PM.have.sales&&!projection){
+    body=stub(`За <b>${monthLabel(key).toLowerCase()}</b> нет подтверждённого факта. ${esc(basis.reason||'')} ${latestKey&&latestKey!==key?`<br><br><button class="btn small" data-plan-month="${latestKey}">Посмотреть план-факт за ${monthLabel(latestKey).toLowerCase()}</button>`:''}`);
+  }else{
+    const actualProfit=projection?projection.actualProfit:!T.partial&&PM.taxSet&&PM.have.acc&&PM.adSource==='финансовые начисления'?T.profit:null;
+    const need=projection&&ok(P.revenue)&&P.revenue>0&&projection.daysLeft>0?Math.max(0,P.revenue-T.net)/projection.daysLeft:null;
+    const target=projection&&ok(P.profit)&&P.profit>0?projection.profit==null?null:projection.profit/P.profit:null;
+    const metric=(label,val)=>`<div><div class="small muted">${label}</div><b style="font-size:20px">${val}</b></div>`;
+    const show=v=>Number.isFinite(v)?rub(v):'—';
+    const actualFull=full.have.sales&&full.range?.to!==basis.to&&basis.model;
+    body=`<div class="grid3">
+      ${bar('Выручка',T.net,P.revenue,rub)}
+      ${bar('Чистая прибыль',actualProfit,P.profit,rub,'Расчёт после известных затрат и налогового резерва.')}
+      ${bar('Реализовано минус возвраты, шт.',T.netQty,planQty,v=>num(v)+' шт.',planQty?'План в штуках = план выручки ÷ средняя цена '+rub(avgPrice)+'.':'')}
     </div>
-    <div class="panel"><div class="panel-head"><h2>Нужный темп</h2><p>Данные есть по ${isoToRu(cov.to)}: ${cov.days} ${plural(cov.days, 'день', 'дня', 'дней')} из ${dim}.</p></div>
-      ${!ok(P.revenue) ? stub('Задайте план выручки, чтобы увидеть нужный темп.') : daysLeft <= 0 ? stub(`Месяц закрыт по данным. Итог: ${pct(T.net / P.revenue, 0)} плана выручки.`) :
-      `<div class="bigpair"><div><div class="small muted">Сейчас в среднем в день</div><div class="v">${rub(perDay)}</div></div>
-       <div><div class="small muted">Нужно в день до конца месяца (${daysLeft} ${plural(daysLeft, 'день', 'дня', 'дней')})</div><div class="v ${need > perDay ? 'neg' : 'pos'}">${rub(need)}</div></div></div>
-       <p style="margin-top:12px">${need <= perDay ? `Текущего темпа хватает: запас ${rub(perDay - need)} в день.` : `Нужно ускориться на ${pct(need / perDay - 1, 0)} — это ещё ${rub(need - perDay)} выручки в день.`}</p>`}</div>
-    ${Object.keys(P.cats || {}).some(k => ok(P.cats[k]?.revenue) || ok(P.cats[k]?.profit)) ? `<div class="panel"><div class="panel-head"><h2>По категориям</h2></div><div class="grid3">${PM.cats.filter(c => P.cats[c.name]).map(c => {
-      const pc = P.cats[c.name];
-      const row = (lbl, f, p) => { if (!ok(p) || p <= 0) return ''; if (f == null) return `<p class="small">${lbl}: <span class="nodata">нет данных</span></p>`; const d = f / p, [cls, t] = statusOf(expectedAtData ? d / expectedAtData : 0); return `<p class="small" style="margin-top:8px">${lbl}: ${rub(f)} из ${rub(p)} <span class="pill ${cls}">${t}</span></p><div class="pbar"><div class="fill" style="width:${Math.min(100, d * 100)}%;background:var(--${cls})"></div><div class="mark" style="left:${expectedAtData * 100}%" data-l=""></div></div>`; };
-      return `<div><h3>${esc(c.name)}</h3>${row('Выручка', c.net, pc.revenue)}${row('Прибыль', c.profit, pc.profit)}</div>`; }).join('')}</div></div>` : ''}`;
+    <div class="panel"><div class="panel-head"><h2>Прогноз на конец месяца</h2><p>${projection?`Полные дни Москвы: ${isoToRu(basis.from)} – ${isoToRu(basis.to)} (${basis.days} из ${dim}). Источник: ${esc(basis.source)}.`:'Прогноз не рассчитан.'}</p></div>
+      ${!projection?`<p class="warn">${esc(basis.reason||'Недостаточно точных финансовых данных.')}</p>`:`
+      <div class="tbl"><table><thead><tr><th>Показатель</th><th class="num">Факт за полные дни</th><th class="num">${projection.daysLeft?'Прогноз на месяц':'Итог по отчёту'}</th><th class="num">План</th><th class="num">${projection.daysLeft?'Прогноз выполнения':'Выполнение'}</th></tr></thead><tbody>
+      <tr><td>Выручка</td><td class="num">${show(T.net)}</td><td class="num">${show(projection.revenue)}</td><td class="num">${show(P.revenue)}</td><td class="num">${P.revenue>0?pct(projection.revenue/P.revenue,1):'—'}</td></tr>
+      <tr><td>Чистая прибыль (расчётная)</td><td class="num">${show(actualProfit)}</td><td class="num">${show(projection.profit)}</td><td class="num">${show(P.profit)}</td><td class="num">${target!=null?pct(target,1):'—'}</td></tr>
+      <tr><td>Реализовано минус возвраты, шт.</td><td class="num">${num(T.netQty)}</td><td class="num">${num(Math.round(projection.qty))}</td><td class="num">${planQty!=null?num(Math.round(planQty)):'—'}</td><td class="num">${planQty>0?pct(projection.qty/planQty,1):'—'}</td></tr>
+      </tbody></table></div>
+      <div class="grid3" style="margin-top:12px">${metric('Выручка в день',show(projection.perDay))}${metric('Дней до конца месяца (включая сегодня)',num(projection.daysLeft))}${metric('Нужная выручка в день для плана',show(need))}</div>
+      ${need!=null?`<p>${need<=projection.perDay?'Текущего темпа достаточно для плана выручки.':'Для плана требуется дополнительно '+rub(need-projection.perDay)+' в день.'}</p>`:''}
+      ${projection.profit==null?'<p class="warn">Прогноз прибыли не показан: не хватает подтверждённых расходов, себестоимости или налога.</p>':''}
+      <p class="small muted">Линейный прогноз, не обещание результата. Текущий день не входит ни в сумму, ни в число дней. Уже начисленная подписка не увеличивается пропорционально дням; предполагаем отсутствие новых фиксированных платежей. Остальные расходы и доходы экстраполируются линейно. Поздние начисления, возвраты и сверка Excel могут изменить результат.</p>
+      ${basis.buyoutsAt?`<p class="small muted">Выкупы за тот же период получены ${esc(timeRu(basis.buyoutsAt))}; начисления обновляются при синхронизации.</p>`:''}`}
+      ${actualFull?`<p class="small muted">Последний основной отчёт по ${isoToRu(full.range.to)} (включая незавершённый день): выручка ${show(full.totals.net)}. Он не использован для расчёта темпа.</p>`:''}
+    </div>
+    ${Object.keys(P.cats||{}).some(k=>ok(P.cats[k]?.revenue)||ok(P.cats[k]?.profit))?`<div class="panel"><div class="panel-head"><h2>По категориям</h2></div><div class="grid3">${PM.cats.filter(c=>P.cats[c.name]).map(c=>{
+      const pc=P.cats[c.name];
+      const row=(lbl,f,p)=>{if(!ok(p)||p<=0)return '';if(f==null)return `<p class="small">${lbl}: <span class="nodata">нет полного расчёта</span></p>`;const d=f/p,[cls,t]=expectedAtData?statusOf(d/expectedAtData):['gray','темп не рассчитан'];return `<p class="small" style="margin-top:8px">${lbl}: ${rub(f)} из ${rub(p)} <span class="pill ${cls}">${t}</span></p><div class="pbar"><div class="fill" style="width:${clamp(d)}%;background:var(--${cls==='gray'?'accent':cls})"></div></div>`;};
+      return `<div><h3>${esc(c.name)}</h3>${row('Выручка',c.net,pc.revenue)}${row('Прибыль',c.partial||actualProfit==null?null:c.profit,pc.profit)}</div>`;
+    }).join('')}</div></div>`:''}`;
   }
   const catNames = [...new Set([...PM.cats.map(c => c.name), ...S.model.cats.map(c => c.name)])];
   el.innerHTML = `<div class="stack">
@@ -3770,7 +3825,7 @@ async function loadFromApi({ quiet = true } = {}) {
     else taken.push(ds);
   }
   S.datasets = [...manual, ...taken];
-  S.api = { catalog:j.catalog||null, backup:j.backup||null, monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
+  S.api = { forecast:j.forecast||null, catalog:j.catalog||null, backup:j.backup||null, monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
   // Себестоимость, введённая в другом браузере, — если здесь её нет
   let pulled = false;
   for (const [sku, v] of Object.entries(j.config?.costs || {})) if (!S.costs[sku] && !S.datasets.some(d => d.data?.cost?.[sku] != null)) { S.costs[sku] = { v, ts: j.config.at }; pulled = true; }
