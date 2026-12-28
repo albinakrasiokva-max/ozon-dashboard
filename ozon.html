@@ -3100,6 +3100,11 @@ function renderData() {
     <div class="panel"><div class="panel-head"><h2>Резервная копия</h2><p>Себестоимость, категории, план, ставки и срезы можно сохранить в файл и перенести в другой браузер. Отчёты в копию не входят — их проще загрузить заново.</p></div>
       <div class="form-row"><button class="btn" id="exportBtn">Скачать настройки</button><label class="btn" for="importInput">Загрузить настройки</label><input type="file" id="importInput" accept=".json" hidden>
       <button class="btn danger" id="resetBtn">Удалить все данные</button></div></div>
+    ${S.api?.backup ? `<div class="panel"><div class="panel-head"><h2>Резервные копии серверной базы</h2><p>Ежедневный снимок db.json по московскому времени, до 7 копий на диске Railway. Отдельные Excel и настройки, сохранённые только в браузере, не входят.</p></div>
+      <p>${S.api.backup.error ? '<span class="neg">'+esc(S.api.backup.error)+'</span>' : 'Копий: '+esc(String(S.api.backup.count))+' · Последняя: '+(S.api.backup.latest?esc(isoToRu(S.api.backup.latest)):'ещё нет')}</p>
+      <p class="muted">Храните копию также на компьютере: локальные снимки не защищают от потери всего диска.</p>
+      ${S.api.backup.downloadAllowed ? '<a class="btn" href="/api/ozon/backup/download" download>Скачать серверную базу JSON</a>' : '<p class="muted">Скачивание через сайт закрыто до настройки пароля входа. Можно скачать файл через защищённую консоль Railway.</p>'}
+    </div>` : ''}
   </div>`;
 }
 
@@ -3760,7 +3765,7 @@ async function loadFromApi({ quiet = true } = {}) {
     else taken.push(ds);
   }
   S.datasets = [...manual, ...taken];
-  S.api = { monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
+  S.api = { backup:j.backup||null, monitor:j.monitor||null, seller: j.seller, perf: j.perf, lastSync: j.lastSync, syncing: j.syncing, skipped, comparison:j.comparison||[], windows: j.windows || [], campaigns: j.campaigns || [] };
   // Себестоимость, введённая в другом браузере, — если здесь её нет
   let pulled = false;
   for (const [sku, v] of Object.entries(j.config?.costs || {})) if (!S.costs[sku] && !S.datasets.some(d => d.data?.cost?.[sku] != null)) { S.costs[sku] = { v, ts: j.config.at }; pulled = true; }

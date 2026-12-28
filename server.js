@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { periodOzz, allocateVerifiedAccruals, allocateVerifiedComparison } from './lib/ozonOzz.js';
 import { loadEnv } from './lib/env.js';
-import { getDb, saveDb } from './lib/db.js';
+import { getDb, saveDb, backupDb, backupStatus, readDbBackup } from './lib/db.js';
 import { getSettings } from './lib/settings.js';
 import { buildDashboard } from './lib/aggregate.js';
 import { syncAll, isSyncing, enabledKeys, sourceStatus, startScheduler, crmSource } from './lib/sync.js';
@@ -94,6 +94,7 @@ function ozonReports() {
   }) : [];
   return {
     comparison, windows, campaigns, config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
+    backup: { ...backupStatus(), downloadAllowed: authEnabled() },
     seller: { on: seller.on, at: seller.at, error: seller.error },
     perf: { on: perf.on, at: perf.at, error: perf.error, ozzError: Object.values(ozz||{}).findLast(x=>x.error)?.error||null },
     // Реклама из начислений нужна, только если за этот месяц нет данных Ozon Performance
@@ -184,6 +185,19 @@ async function handle(req, res) {
   if (method === 'GET' && (p === '/ozon' || p === '/ozon.html')) {
     res.writeHead(200, HTML_HEADERS);
     return fs.createReadStream(path.join(ROOT, 'ozon.html')).pipe(res);
+  }
+  // Полная база никогда не доступна в публичном режиме, даже по прямой ссылке.
+  if (method === 'GET' && p === '/api/ozon/backup/download') {
+    if (!authEnabled() || !isAuthed(req)) throw fail(403, 'Скачивание базы доступно только после входа по паролю');
+    const buffer = readDbBackup();
+    if (!buffer) throw fail(404, 'Сохранённая база ещё не создана');
+    const date = new Date().toISOString().slice(0,10);
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': 'attachment; filename="ozon-db-' + date + '.json"',
+      'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'
+    });
+    return res.end(buffer);
   }
   if (method === 'GET' && p === '/api/ozon/reports') return send(res, 200, ozonReports());
   // Себестоимость, налог и пороги «Аналитики Ozon» — страница присылает их, чтобы сервер считал сводку для Telegram
@@ -322,6 +336,18 @@ if (startupError) {
   console.error(startupError);
   process.exit(1);
 }
+
+// Проверяем базу и создаём копию до запуска синхронизации, даже при NO_SYNC.
+try {
+  getDb();
+  backupDb();
+} catch (e) {
+  console.error('[db] Запуск остановлен: база или резервная копия требует проверки.', e.message);
+  process.exit(1);
+}
+setInterval(() => {
+  try { backupDb(); } catch (e) { console.error('[db]', e.message); }
+}, 60 * 60 * 1000).unref();
 
 // Хостинг останавливает контейнер сигналом SIGTERM: дописываем базу и закрываемся
 for (const sig of ['SIGTERM', 'SIGINT']) {
