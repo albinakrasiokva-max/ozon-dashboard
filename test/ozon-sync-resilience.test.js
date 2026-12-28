@@ -14,7 +14,7 @@ const ok=x=>Response.json(x);
 const deny=()=>Response.json({message:'test permission'},{status:403});
 const op={operation_date:yesterday,operation_type_name:'Доставка покупателю',amount:80,accruals_for_sale:100,sale_commission:-20,items:[{sku:1,name:'Test'}],services:[]};
 
-async function run(analyticsMode,stockMode='fallback',financialMode='ok'){
+async function run(analyticsMode,stockMode='fallback',financialMode='ok',forecastBuyouts='ok'){
   const db=getDb();db.state={};db.raw={ozon:structuredClone(prior)};db.store={ozonConfig:{tax:6,costs:{1:10}}};
   const old=globalThis.fetch, calls=[];
   globalThis.fetch=async (url,opts)=>{
@@ -31,7 +31,7 @@ async function run(analyticsMode,stockMode='fallback',financialMode='ok'){
       case '/v3/finance/transaction/list':return ['denied','fallback','malformed'].includes(financialMode)?deny():ok({result:{operations:yesterday>=b.filter.date.from.slice(0,10)&&yesterday<=b.filter.date.to.slice(0,10)?[op]:[],page_count:1}});
       case '/v1/finance/accrual/types':return ok({accrual_types:[]});
       case '/v1/finance/accrual/by-day':return financialMode==='denied'?deny():financialMode==='malformed'?ok({unexpected:true}):ok({accruals:[]});
-      case '/v1/finance/products/buyout':return ok({products:[]});
+      case '/v1/finance/products/buyout':return forecastBuyouts==='malformed'&&b.date_to===yesterday?ok({unexpected:true}):ok({products:[]});
       case '/v3/finance/transaction/totals':return ok({result:{accruals_for_sale:100,sale_commission:-20}});
       default:throw Error('Unexpected request: '+path);
     }
@@ -96,4 +96,20 @@ test('malformed daily accrual response is not a successful zero-income report',a
   const {raw,monitor}=await run('basic','fallback','malformed');
   assert.match(raw.reportsError,/некорректный ответ/);
   assert.equal(monitor.capabilities.finance,'unavailable');assert.equal(monitor.current,null);
+});
+
+test('синхронизация отдаёт отдельный точный прогнозный срез и запрашивает выкупы по его датам',async()=>{
+  const {raw,calls}=await run('extended','warehouse');
+  const today=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const from=today.slice(0,7)+'-01';
+  if(yesterday<from){assert.equal(raw.forecast.dataset,null);return;}
+  assert.deepEqual(raw.forecast.dataset.period,{from,to:yesterday});
+  assert.ok(calls.some(c=>c.path==='/v1/finance/products/buyout'&&c.b.date_from===from&&c.b.date_to===yesterday));
+  assert.ok(raw.reports.every(r=>!r.id?.startsWith('api-forecast')));
+});
+
+test('неизвестный формат выкупов не считается нулём в прогнозе',async()=>{
+  const {raw}=await run('extended','warehouse','ok','malformed');
+  assert.equal(raw.forecast.dataset,null);
+  assert.ok(raw.reports.some(d=>d.type==='accruals'));
 });
