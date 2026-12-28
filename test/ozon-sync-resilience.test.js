@@ -1,0 +1,72 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { sync } from '../lib/connectors/ozon.js';
+import { getDb, isoDay } from '../lib/db.js';
+import { planWindows } from '../lib/ozonReports.js';
+import { buildOzonMonitor } from '../lib/ozonMonitor.js';
+
+const env = { NO_SLEEP:'1', OZON_CLIENT_ID:'test', OZON_API_KEY:'test', OZON_FROM:isoDay(new Date(new Date().getFullYear(),new Date().getMonth()-1,1)).slice(0,7) };
+Object.assign(process.env,env);
+const yesterday=planWindows()[0].to;
+const prevStock={type:'stock',snapshotDate:'2020-01-01',loadedAt:'2020-01-01T00:00:00Z',data:{items:{1:{sku:1,available:99,avgDaily:2}}}};
+const prior={days:{[yesterday]:{ordered:99,revenue:999}},sales:[{qty:99}],stocks:[{article:'old',qty:99}],reports:[prevStock]};
+const ok=x=>Response.json(x);
+const deny=()=>Response.json({message:'test permission'},{status:403});
+const op={operation_date:yesterday,operation_type_name:'Доставка покупателю',amount:80,accruals_for_sale:100,sale_commission:-20,items:[{sku:1,name:'Test'}],services:[]};
+
+async function run(analyticsMode,stockMode='fallback',financialMode='ok'){
+  const db=getDb();db.state={};db.raw={ozon:structuredClone(prior)};db.store={ozonConfig:{tax:6,costs:{1:10}}};
+  const old=globalThis.fetch, calls=[];
+  globalThis.fetch=async (url,opts)=>{
+    const path=new URL(url).pathname,b=JSON.parse(opts.body);calls.push({path,b});
+    switch(path){
+      case '/v2/analytics/stock_on_warehouses': return deny();
+      case '/v4/product/info/stocks':return stockMode==='denied'?deny():ok({items:[{offer_id:'test',stocks:[{sku:1,present:10,reserved:2}]}]});
+      case '/v1/analytics/data': {
+        if(analyticsMode==='denied'||b.metrics.length>2)return deny();
+        return ok({result:{data:[{dimensions:[{id:1,name:'Test'},{id:yesterday}],metrics:[100,1]}]}});
+      }
+      case '/v3/finance/transaction/list':return financialMode==='denied'?deny():ok({result:{operations:yesterday>=b.filter.date.from.slice(0,10)&&yesterday<=b.filter.date.to.slice(0,10)?[op]:[],page_count:1}});
+      case '/v1/finance/products/buyout':return ok({products:[]});
+      case '/v3/finance/transaction/totals':return ok({result:{accruals_for_sale:100,sale_commission:-20}});
+      default:throw Error('Unexpected request: '+path);
+    }
+  };
+  try {const raw=await sync();db.raw.ozon=raw;db.status={ozon:{ok:true,lastOkAt:new Date().toISOString()}};return {raw,calls,monitor:buildOzonMonitor(db,['ozon'])};}
+  finally {globalThis.fetch=old;}
+}
+
+test('403 in both analytics queries: finance and fallback stocks still refresh; orders are unknown',async()=>{
+  const {raw,calls,monitor}=await run('denied');
+  assert.match(raw.analyticsError,/403/);
+  assert.equal(raw.reportsError,null);assert.equal(raw.stockError,null);
+  assert.equal(raw.days[yesterday].ordered,99); // historical data preserved, not fresh
+  assert.ok(calls.some(c=>c.path==='/v3/finance/transaction/list'));
+  assert.equal(raw.comparison.find(w=>w.key==='d7').finance.net,100);
+  assert.equal(raw.comparison.find(w=>w.key==='d7').funnel,null);
+  const stock=raw.reports.find(r=>r.type==='stock');
+  assert.equal(stock.data.items[1].available,8);assert.equal(stock.data.items[1].avgDaily,null);
+  assert.equal(stock.data.hasVelocity,false);
+  assert.equal(monitor.sources[0].state,'partial');assert.equal(monitor.orders,null);
+  assert.equal(monitor.current.income,100);assert.equal(monitor.stockAvailable,1);assert.equal(monitor.low,null);
+});
+
+test('403 extended analytics only: retry base metrics, restore orders and velocity',async()=>{
+  const {raw,monitor,calls}=await run('basic');
+  assert.equal(raw.analyticsError,null);assert.equal(raw.days[yesterday].ordered,1);
+  assert.equal(raw.days[yesterday].views,null);assert.equal(monitor.orders,1);
+  assert.equal(raw.comparison.find(w=>w.key==='d7').funnel.total.orders,1);
+  assert.equal(raw.reports.find(r=>r.type==='stock').data.hasVelocity,true);
+  assert.deepEqual(calls.filter(c=>c.path==='/v1/analytics/data').map(c=>c.b.metrics.length),[4,2]);
+});
+
+test('both stock endpoints denied: preserve historical stock with original date; finance and orders refresh',async()=>{
+  const {raw,monitor}=await run('basic','denied');
+  assert.match(raw.stockError,/403/);assert.equal(raw.reports.find(r=>r.type==='stock').snapshotDate,'2020-01-01');
+  assert.equal(monitor.stockAvailable,null);assert.equal(monitor.orders,1);assert.equal(monitor.current.income,100);
+});
+
+test('finance denied: do not expose stale finance as fresh even if other data refresh',async()=>{
+  const {raw,monitor}=await run('basic','fallback','denied');
+  assert.match(raw.reportsError,/403/);assert.equal(monitor.current,null);assert.equal(monitor.orders,1);
+});
