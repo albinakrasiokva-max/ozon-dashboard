@@ -93,6 +93,7 @@ function ozonReports() {
     return {...w,ads:a?.ads||null,adsAt:a?.at||null,ozz:detail,ozzFinance:finance===w.finance?null:finance};
   }) : [];
   return {
+    forecast: seller.on ? db.raw.ozon?.forecast || null : null,
     comparison, windows, campaigns, config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
     backup: { ...backupStatus(), downloadAllowed: authEnabled() },
     catalog: seller.on ? db.raw.ozon?.catalog || null : null,
