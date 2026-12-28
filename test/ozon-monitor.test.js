@@ -41,3 +41,14 @@ test('unknown available quantity is not a zero stock or an all-clear',()=>{
   const db=fixture();db.raw.ozon.reports[0].data.items[1].available=null;
   const r=buildOzonMonitor(db,['ozon'],now);assert.equal(r.low,null);assert.ok(r.notices.some(n=>n.text.includes('срок остатка неизвестен')));
 });
+
+test('access status from stale or old snapshots is unknown, independent of subscription date',()=>{
+  const db=fixture();
+  db.raw.ozon.access={analytics:'basic',stock:'product',finance:'available'};
+  let r=buildOzonMonitor(db,['ozon','ozonPerf'],now);
+  assert.equal(r.capabilities.funnel,'limited');assert.equal(r.capabilities.stock,'limited');
+  assert.equal(r.capabilities.advertising,'available');
+  db.status.ozon.lastOkAt='2027-01-05T00:00:00Z';
+  r=buildOzonMonitor(db,['ozon','ozonPerf'],now);
+  assert.equal(r.capabilities.funnel,'unknown');assert.equal(r.capabilities.finance,'unknown');
+});
