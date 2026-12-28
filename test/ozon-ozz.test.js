@@ -121,3 +121,18 @@ test('CPC: не распределять при несовпадении пер�
   const assigned=comparisonFinance([...ops.slice(1),...cpc,{type:'ITEM',operation_type_name:'Оплата за клик',amount:-2,items:[{sku:sku1}]}],p);
   assert.equal(allocateCpcComparison(assigned,ads),assigned);
 });
+
+test('ОЗЗ: общая сумма распределяемых SKU должна совпадать до копейки',()=>{
+  const a=accrualsDataset(ops,p), f=comparisonFinance(ops,p);
+  for(const bad of [{...summary(),items:{}},{...summary(),items:{...summary().items,[sku1]:{spend:21.01}}},{...summary(),items:{...summary().items,[sku1]:{spend:-21}}}]){
+    assert.equal(allocateOzzAccruals(a,bad,legacy),a);
+    assert.equal(allocateOzzComparison(f,bad,legacy),f);
+  }
+});
+test('ОЗЗ: для общего ярлыка Продвижение товара статистика другого периода не подтверждает начисления',()=>{
+  const a=accrualsDataset(ops,p), f=comparisonFinance(ops,p);
+  const ads={source:'api',period:{...p,to:p.from},campaigns:legacy};
+  assert.equal(allocateVerifiedComparison(f,summary(),ads),f);
+  assert.equal(allocateVerifiedAccruals(a,summary(),{...ads,data:{campaigns:legacy}}),a);
+  assert.equal(allocateVerifiedComparison(f,summary(),{...ads,period:p,source:'manual'}),f);
+});
