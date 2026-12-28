@@ -59,6 +59,7 @@ test('PUBLIC_ACCESS=1 — открывается без пароля', async () 
     assert.equal(lg.status, 302); assert.equal(lg.headers.location, '/', 'старая ссылка на вход ведёт на главную');
     const st = JSON.parse((await req('http://127.0.0.1:3963/api/status')).body);
     assert.equal(st.auth, false);
+    assert.equal((await req('http://127.0.0.1:3963/api/ozon/backup/download')).status, 403);
     assert.match(log, /открыт без пароля/);
   } finally { p.kill(); }
 });
@@ -69,6 +70,7 @@ test('без входа: страница ведёт на /login, API отвеч
   assert.equal((await req(base + '/api/dashboard')).status, 401);
   assert.equal((await req(base + '/api/store/docs')).status, 401);
   assert.equal((await req(base + '/api/docs/abc/file')).status, 401);
+  assert.equal((await req(base + '/api/ozon/backup/download')).status, 401);
   assert.equal((await req(base + '/api/health')).status, 200);
   const lp = await req(base + '/login');
   assert.equal(lp.status, 200); assert.match(lp.body, /Дашборд закрыт паролем/);
@@ -104,6 +106,11 @@ test('запрос с чужого сайта отклоняется, со св�
   assert.equal(evil.status, 403);
   const own = await req(base + '/api/store/tasks/t1', { method: 'PATCH', headers: { cookie, Origin: base, 'Content-Type': 'application/json' }, body: '{"title":"x"}' });
   assert.equal(own.status, 200);
+  const backup = await req(base + '/api/ozon/backup/download', { headers: { cookie } });
+  assert.equal(backup.status, 200);
+  assert.match(backup.headers['content-disposition'], /^attachment;/);
+  assert.equal(backup.headers['cache-control'], 'no-store');
+  assert.deepEqual(JSON.parse(backup.body), JSON.parse(fs.readFileSync(path.join(DIR,'data','db.json'),'utf8')));
 });
 
 test('выход очищает cookie', async () => {
