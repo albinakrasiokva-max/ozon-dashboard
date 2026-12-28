@@ -1068,7 +1068,7 @@ function compareApiSets(windows,keys,audits={}){
 
   return keys.map(key=>{
     const w=windows.find(x=>x.key===key);
-    if(!w||!w.finance||!w.funnel||!w.ads)return {};
+    if(!w||!w.finance||!w.ads)return {};
     const raw=w.finance, candidate=raw.period&&audits[compareAuditKey(raw.period)];
     let finance=compareReclassify(w.ozzFinance||raw,w.ads);
     if(candidate){
@@ -1076,7 +1076,7 @@ function compareApiSets(windows,keys,audits={}){
       if(!error)finance=compareAuditAllocation(raw,finance,candidate.data);
       else finance={...finance,auditError:error};
     }
-    return {finance:{data:finance,fileName:finance.source==='verifiedExcel'?'Excel (сверка с API)':'Seller API'},ads:{data:w.ads,fileName:'Performance API'},...(w.ozz?{ozz:w.ozz}:{}),funnel:{data:w.funnel,fileName:'Seller Analytics API'}};
+    return {finance:{data:finance,fileName:finance.source==='verifiedExcel'?'Excel (сверка с API)':'Seller API'},ads:{data:w.ads,fileName:'Performance API'},...(w.ozz?{ozz:w.ozz}:{}),funnel:w.funnel?{data:w.funnel,fileName:'Seller Analytics API'}:null,allowMissingFunnel:true};
   });
 }
 let compareShowAll = false;
@@ -1187,8 +1187,10 @@ function compareSkuMetrics(w,id){
     reportedDrr:ad?.cpc?.drr,maxCpc:r?.maxCpc,maxDrr:r?.maxDrr};
 }
 function compareWindow(set, costOf, taxRate) {
-  const a=set.finance?.data, f=set.funnel?.data, adv=set.ads?.data;
-  if(!a||!f||!adv) return null;
+  const a=set.finance?.data, adv=set.ads?.data;
+  const missingFunnel=!set.funnel?.data;
+  if(!a||!adv||(missingFunnel&&!set.allowMissingFunnel)) return null;
+  const f=set.funnel?.data||{period:a.period,total:{},items:{},source:'unavailable'};
   if(![f,adv].every(x=>sameComparePeriod(a.period,x.period))) throw new UserError('Даты трёх отчётов в одном периоде должны совпадать.');
   const rows=Object.fromEntries(Object.entries(a.items).map(([k,v])=>[k,{...v}]));
   let shared=0, cost=0, missing=[];
@@ -1230,7 +1232,7 @@ function compareWindow(set, costOf, taxRate) {
     skuAds[sku]=compareAdBreakdown(adv.campaigns.filter(c=>+c.sku===sku));
   }
   const adStats={clicks:sum(adv.campaigns,c=>c.clicks),impr:sum(adv.campaigns,c=>c.impr),orders:sum(adv.campaigns,c=>c.orders),sales:sum(adv.campaigns,c=>c.sales)};
-  return {ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,cpcAllocated:a.cpcAllocated,source:a.source||'manual',auditError:a.auditError,auditAllocationPending:a.auditAllocationPending,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
+  return {missingFunnel,ozz:set.ozz||null,ozzAllocated:a.ozzAllocated,cpcAllocated:a.cpcAllocated,source:a.source||'manual',auditError:a.auditError,auditAllocationPending:a.auditAllocationPending,adsReconciled:a.adsReconciled,missingImpressions,partialAds,otherAds:a.otherAds,adStats,adByTool,skuAds,period:a.period,net:a.net,total:a.total,sold:a.sold,returned:a.returned,prior:a.prior,unknownDate:a.unknownDate,cpc:a.cpc,cpo:a.cpo,spend,reportSpend,shared,cost,tax,missing,profit:tax==null?null:a.total-cost-tax,rows,funnel,funnelRows};
 }
 
 </script>
@@ -3039,7 +3041,7 @@ function renderCompare() {
   const panels=compareSets.map((set,i)=>`<div class="panel"><div class="panel-head"><h2>${i?'После смены стратегии':'До смены стратегии'}</h2></div>
     <button type="button" class="btn" data-compare-choose="${i}">Загрузить 3 отчёта Excel</button><input type="file" id="cmp-file-${i}" data-compare-input="${i}" accept=".xlsx,.csv" multiple hidden>
     <ul class="cmp-upload-list">${Object.entries(kinds).map(([k,label])=>`<li>${label}: ${set[k]?esc(set[k].fileName)+' ('+isoToRu(set[k].data.period.from)+' – '+isoToRu(set[k].data.period.to)+')':'не загружен'}</li>`).join('')}</ul></div>`);
-  const windows=S.api?.comparison||[], available=windows.filter(w=>w.finance&&w.funnel&&w.ads);
+  const windows=S.api?.comparison||[], available=windows.filter(w=>w.finance&&w.ads);
   const apiSets=compareApiSets(available,compareKeys,compareAudits);
   const periodText=w=>isoToRu(w.from)+' – '+isoToRu(w.to);
   const controls=compareKeys.map((key,i)=>`<div><label for="cmp-api-${i}">${i?'После':'До'}</label><select id="cmp-api-${i}" data-compare-key="${i}"><option value="">Выберите период</option>${available.map(w=>`<option value="${esc(w.key)}" ${w.key===key?'selected':''}>${esc(w.label)} · ${periodText(w)}</option>`).join('')}</select></div>`);
@@ -3080,6 +3082,7 @@ function renderCompare() {
     if([a,b].some(x=>x.ozz?.daily&&x.ozz.daily.daysReturned<x.ozz.daily.daysRequested))notes.push('Ежедневная сводка ОЗЗ содержит не все календарные дни; показаны суммы только по строкам, возвращённым Ozon.');
     if(compareMode==='api'&&[a,b].some(x=>!x.ozz))notes.push('Детальный отчёт ОЗЗ пока недоступен для одного или обоих периодов.');
     if([a,b].some(x=>x.adsReconciled))notes.push('Неуточнённое продвижение отнесено к оплате за заказ по совпадающим расходам двух API; итог рекламы не изменился.');
+    if([a,b].some(x=>x.missingFunnel))notes.push('Воронка Seller Analytics недоступна для одного или обоих периодов: показатели заказов и показов оставлены пустыми. Финансы и реклама показаны отдельно.');
     if([a,b].some(x=>x.missingImpressions))notes.push('Seller API вернул нулевые показы при наличии заказов: показы недостоверны и отображаются прочерком.');
     if([a,b].some(x=>x.partialAds))notes.push('В статистике ОЗЗ есть расходы без отражённых продаж: рекламные метрики частичные и не подходят для оценки прироста от ОЗЗ.');
     if(!ok(a.cpc)||!ok(b.cpc))notes.push('Разбивка рекламы по инструментам не согласуется с суммой услуг одного из периодов; показан только общий расход по доступным начислениям.');
