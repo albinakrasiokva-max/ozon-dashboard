@@ -36,3 +36,8 @@ test('daily snapshots deduplicate by day and update on new sync; no retroactive 
  assert.equal(recordOzonMonitor(db,['ozon'],new Date('2027-01-09T07:00:00Z')),true);
  assert.equal(db.state.ozonMonitorV1.length,2);
 });
+
+test('unknown available quantity is not a zero stock or an all-clear',()=>{
+  const db=fixture();db.raw.ozon.reports[0].data.items[1].available=null;
+  const r=buildOzonMonitor(db,['ozon'],now);assert.equal(r.low,null);assert.ok(r.notices.some(n=>n.text.includes('срок остатка неизвестен')));
+});

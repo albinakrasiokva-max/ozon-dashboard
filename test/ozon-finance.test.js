@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { windowCalc } from '../lib/ozonDigest.js';
-import { accrualsDataset, comparisonWindows, comparisonFinance, comparisonFunnel, adsDataset } from '../lib/ozonReports.js';
+import { accrualsDataset, comparisonWindows, comparisonFinance, comparisonFunnel, adsDataset, stockDataset } from '../lib/ozonReports.js';
 
 const html = readFileSync(new URL('../ozon.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
@@ -20,7 +20,7 @@ const model = (datasets, costs = { 1: 90 }, pk = 'all') => {
   ctx.input = { datasets, costs, pk };
   return vm.runInContext(`S.datasets = input.datasets; S.costs = Object.fromEntries(Object.entries(input.costs).map(([sku,v])=>[sku,{v}]));
     S.settings.rates.tax = 6; const M = buildModel(input.pk);
-    ({ M, F: moneyOf(M), W: windowProfit(M), U: M.byId[1] ? unitRow(M.byId[1]) : null })`, ctx);
+    ({ M, F: moneyOf(M), P: purchasePlan(M), W: windowProfit(M), U: M.byId[1] ? unitRow(M.byId[1]) : null })`, ctx);
 };
 test('финансовые начисления, не Performance; подписка отдельно; SKU без продаж в прибыли', () => {
   const a = acc([item(1, { soldQty: 2, soldAmt: 1000, soldLoyal: 100 }, { commission: 300, logistics: 100, ads: 100 }), item(2, {}, { storage: 30 })], { adsOther: 200, adsSub: 50 });
@@ -616,4 +616,50 @@ test('нулевые продажи: сверка учитывает общую 
   assert.equal(M.adCheck.direct,7);
   assert.equal(M.adCheck.unallocated,11);
   assert.equal(M.adCheck.difference,0);
+});
+
+test('остатки API: неизвестный путь и неполный остаток не превращаются в ноль, скорость без округления',()=>{
+  const day=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const d=stockDataset([{sku:1,free_to_sell_amount:5,reserved_amount:2,promised_amount:3},{sku:1,free_to_sell_amount:2,reserved_amount:1,promised_amount:null},{sku:2,free_to_sell_amount:null,reserved_amount:0,promised_amount:0}],{1:1},day);
+  assert.equal(d.data.items[1].available,7);
+  assert.equal(d.data.items[1].inbound,null);
+  assert.equal(d.data.items[1].avgDaily,1/28);
+  assert.equal(d.data.items[1].daysLeft,196);
+  assert.equal(d.data.items[2].available,null);
+  assert.equal(d.data.items[2].avgDaily,0);
+});
+test('закупка: прибыльный SKU с актуальной скоростью и известными поставками, округление партии',()=>{
+  const day=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const a=acc([item(1,{soldQty:5,soldAmt:1000})]);
+  const stock=stockDataset([{sku:1,free_to_sell_amount:4,reserved_amount:0,promised_amount:10}],{1:56},day);
+  const {M,P}=model([a,stock]);
+  assert.equal(M.byId[1].stock.days,2);
+  assert.equal(M.byId[1].stock.value,360);
+  assert.equal(P.must[0].need,46);
+  assert.equal(P.qty,300);
+  assert.equal(P.total,27000);
+  assert.equal(P.incomplete,false);
+});
+test('закупка: старые срезы, неизвестная скорость или неизвестный путь блокируют объём и бюджет',()=>{
+  const day=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const a=acc([item(1,{soldQty:5,soldAmt:1000})]);
+  const row={sku:1,free_to_sell_amount:4,reserved_amount:0,promised_amount:10};
+  for(const stock of [stockDataset([row],{1:56},'2020-01-01'),stockDataset([row],null,day),stockDataset([{...row,promised_amount:null}],{1:56},day),stockDataset([{...row,free_to_sell_amount:null}],{1:56},day)]){
+    const {P}=model([a,stock]); assert.equal(P.qty,0);assert.equal(P.blocked.length,1);assert.equal(P.incomplete,true);
+  }
+});
+test('закупка: убыточный SKU и SKU без себестоимости только условные; достаточный путь исключает заказ',()=>{
+  const day=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const stock=stockDataset([{sku:1,free_to_sell_amount:4,reserved_amount:0,promised_amount:10}],{1:56},day);
+  const a=acc([item(1,{soldQty:5,soldAmt:1000})]);
+  for(const costs of [{1:300},{}]){
+    const {P}=model([a,stock],costs);assert.equal(P.must.length,0);assert.equal(P.review.length,1);assert.equal(P.total,0);assert.equal(P.incomplete,true);
+  }
+  stock.data.items[1].inbound=100;
+  const {P}=model([a,stock]);assert.equal(P.covered.length,1);assert.equal(P.qty,0);
+});
+test('избыток и нулевой спрос отличаются от отсутствующей скорости',()=>{
+  const day=new Date(Date.now()+10800000).toISOString().slice(0,10);
+  const stock=stockDataset([{sku:1,free_to_sell_amount:160,reserved_amount:0,promised_amount:0},{sku:2,free_to_sell_amount:10,reserved_amount:0,promised_amount:0}],{1:56},day);
+  const {M,P}=model([stock]);assert.equal(M.byId[1].stock.status,'excess');assert.equal(M.byId[1].stock.excess,40);assert.equal(M.byId[2].stock.status,'nosales');assert.equal(P.qty,0);
 });

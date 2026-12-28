@@ -773,15 +773,16 @@ const PARSERS = [ ...closingParsers,
         const sku = isSku(g(r, 'sku')); if (!sku) continue;
         const n = k => parseNum(g(r, k));
         const it = items[sku] ||= { sku, name: String(g(r, 'name') ?? ''), article: fixArticle(g(r, 'article')), liquidity: '', daysLeft: null, avgDaily: null, daysNoSales: null, fee: 0, total: 0, available: 0, inbound: 0 };
-        it.available += n('available') || 0; it.total += n('total') || 0; it.fee += n('fee') || 0;
-        it.inbound += (n('requested') || 0) + (n('inbound') || 0);
+        it.available = it.available == null || n('available') == null || n('available') < 0 ? null : it.available + n('available'); it.total += n('total') || 0; it.fee += n('fee') || 0;
+        it.inbound = it.inbound == null || idx.requested < 0 || idx.inbound < 0 || n('requested') == null || n('inbound') == null ? null : it.inbound + n('requested') + n('inbound');
         if (!aggregated) { it.liquidity = String(g(r, 'liquidity') ?? ''); it.daysLeft = n('daysLeft'); it.avgDaily = n('avgDaily'); it.daysNoSales = n('daysNoSales'); }
-        else if (n('avgDaily') != null) it.avgDaily = (it.avgDaily || 0) + n('avgDaily');
+        else if (n('avgDaily') == null || n('avgDaily') < 0) it.velocityIncomplete = true;
+        else it.avgDaily = (it.avgDaily || 0) + n('avgDaily');
         if (costCol >= 0) { const c = parseNum(r[costCol]); if (c > 0) cost[sku] = c; }
       }
-      if (aggregated) for (const it of Object.values(items)) it.daysLeft = it.avgDaily > 0 ? Math.floor(it.available / it.avgDaily) : null;
+      if (aggregated) for (const it of Object.values(items)) { if(it.velocityIncomplete) it.avgDaily = null; it.daysLeft = it.avgDaily > 0 && it.available != null ? Math.floor(it.available / it.avgDaily) : null; }
       if (!Object.keys(items).length) throw new UserError(`«${ctx.fileName}»: в отчёте по остаткам нет строк с товарами.`);
-      return { snapshotDate: snap, data: { items, cost, hasVelocity: idx.avgDaily >= 0 }, warnings: warn };
+      return { snapshotDate: snap, data: { items, cost, hasVelocity: idx.avgDaily >= 0, velocitySource: 'excel-28' }, warnings: warn };
     }
   },
   /* ---------- Цены и товары (CSV/XLSX из раздела цен): цена, себестоимость, показы ---------- */
@@ -1450,6 +1451,7 @@ function buildModel(pk) {
   M.have = { real: real.length > 0, ads: ads.length > 0, acc: acc.length > 0, stock: !!stockDs, prices: !!pricesDs, any: S.datasets.length > 0 };
   M.range = coverage(acc.some(d => d.data.hasSales) ? acc.filter(d => d.data.hasSales) : real.length ? real : ads.length ? ads : acc, pk);
   M.stockDate = stockDs?.snapshotDate || null;
+  M.stockSource = stockDs?.source; M.stockVelocitySource = stockDs?.data?.velocitySource;
   M.pricesDate = pricesDs?.snapshotDate || null;
   const get = sku => M.byId[sku] ||= newSku(sku);
 
@@ -1675,43 +1677,49 @@ function categoriesOf(list) {
 }
 
 /* ---------- Остатки: скорость продаж, дни до обнуления, рекомендация ---------- */
+const stockNumber = v => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const stockToday = () => new Date(Date.now() + 10800000).toISOString().slice(0,10);
 function computeStock(M, items) {
   const { stockCrit: crit, stockWarn: warn } = S.settings;
-  const days = M.range?.days || null;
+  const fresh = M.stockDate === stockToday();
   const res = [];
   for (const s of Object.values(M.byId)) {
     const it = items[s.sku];
-    if (!it) { s.stock = null; continue; }
-    let vel = null, velSrc = '';
-    if (ok(it.avgDaily)) { vel = it.avgDaily; velSrc = 'Ozon, 28 дней'; }
-    else if (days && s.netQty > 0) { vel = s.netQty / days; velSrc = 'по продажам за период'; }
-    let d = null;
-    if (vel > 0) d = ok(it.daysLeft) && velSrc.startsWith('Ozon') ? it.daysLeft : Math.floor(it.available / vel);
-    const status = S.settings.archived?.includes(String(s.sku)) ? 'archived' : vel == null ? 'unknown' : vel <= 0 ? 'nosales' : d < crit ? 'crit' : d < warn ? 'warn' : 'ok';
-    s.stock = { ...it, vel, velSrc, days: d, status, runOut: d != null && M.stockDate ? addDays(M.stockDate, d) : null };
+    if (!it && (!M.have.stock || !s.hasSales)) { s.stock = null; continue; }
+    const base = it || {available:null,inbound:null,avgDaily:null};
+    const available = stockNumber(base.available) ? base.available : null;
+    // Старые API-срезы не позволяют отличить отсутствующее поле от нуля.
+    const inbound = stockNumber(base.inbound) && (M.stockSource !== 'api' || M.stockVelocitySource === 'orders-28-complete') ? base.inbound : null;
+    const vel = stockNumber(base.avgDaily) && (M.stockSource !== 'api' || M.stockVelocitySource === 'orders-28-complete') ? base.avgDaily : null;
+    const velSrc = vel == null ? '' : M.stockSource === 'api' ? 'Заказы API, 28 полных дней' : 'Excel Ozon, 28 дней';
+    const archived = S.settings.archived?.includes(String(s.sku));
+    const d = fresh && !archived && available != null && vel > 0 ? Math.floor(available / vel) : null;
+    const status = archived ? 'archived' : !fresh ? 'stale' : available == null || vel == null ? 'unknown' : vel === 0 ? 'nosales' : d < crit ? 'crit' : d < warn ? 'warn' : d > 60 ? 'excess' : 'ok';
+    s.stock = { ...base, available, inbound, vel, velSrc, days: d, status, runOut: d != null ? addDays(M.stockDate, d) : null,
+      value: available != null && s.cost.v > 0 ? available * s.cost.v : null,
+      excess: d > 60 ? Math.max(0,Math.floor(available - vel * 60)) : null };
     s.stock.advice = supplyAdvice(s);
     res.push(s);
   }
   return res;
 }
-/** Сколько заказать: потребность, округлённая вверх до кратного партии (не меньше одной партии). */
-function lotQty(need) { const lot = Math.ceil(+S.settings.minLot || 0); return need <= 0 ? 0 : lot > 0 ? Math.ceil(need / lot) * lot : need; }
+function lotQty(need) { const lot = Math.max(0,Math.ceil(+S.settings.minLot || 0)); return need <= 0 ? 0 : lot > 0 ? Math.ceil(need / lot) * lot : need; }
 function supplyAdvice(s) {
-  if(s.stock.status==='archived') return {text:'Снят с поставок', level:'gray', lot:0,need:0};
   const st = s.stock, T = S.settings.supplyDays;
-  if (st.vel == null) return { text: 'Нет данных о скорости продаж', level: 'gray' };
-  if (st.vel <= 0) return st.available > 0 ? { text: 'Продаж нет — поставка не нужна', level: 'gray' } : { text: 'Нет ни остатка, ни продаж', level: 'gray' };
+  if(st.status==='archived') return {text:'Снят с поставок', level:'gray', lot:0,need:0};
+  if(st.status==='stale') return {text:'Устаревший срез — обновите остатки',level:'gray',blocked:true};
+  if(st.status==='unknown') return {text:'Нет достоверных данных об остатке или скорости',level:'gray',blocked:true};
+  if(st.vel === 0) return {text:'Зафиксированных продаж нет — проверить спрос',level:'gray'};
+  if(st.status==='excess') return {text:'Запас больше 60 дней — новая поставка не нужна',level:'gray'};
+  if(st.days >= S.settings.stockWarn) return {text:'Запаса достаточно',level:'pos'};
+  if(st.inbound == null) return {text:'Остатка мало — уточните количество и сроки поставок в пути',level:'warn',blocked:true};
   const need = Math.max(0, Math.ceil(st.vel * T - st.available - st.inbound));
   const lot = lotQty(need);
-  const lotTxt = lot > need ? `${num(lot)} шт — кратно партии ${num(S.settings.minLot)} шт (на ${T} дн. продаж нужно около ${num(need)} шт)` : `${num(lot)} шт на ${T} дн. продаж`;
-  const grp = s.abcProfit || s.abcRevenue;
-  if (st.days < S.settings.stockWarn) {
-    if (grp === 'C') return { text: `Остатка мало, но товар в группе C${s.abcProfit ? ' по прибыли' : ' по выручке'} — пополняйте, только если он нужен в ассортименте (${lotTxt})`, level: 'warn', need, lot };
-    if (need === 0) return { text: `Остатка мало, но поставки в пути (${st.inbound} шт) покрывают ${T} дн. продаж`, level: 'acc' };
-    return { text: `Пора поставлять: ${lotTxt}${st.inbound ? `, с учётом ${st.inbound} шт в пути` : ''}`, level: 'neg', need, lot };
-  }
-  if (st.days > 60) return { text: 'Запаса больше чем на 60 дней — новая поставка не нужна', level: 'gray' };
-  return { text: 'Запаса достаточно', level: 'pos' };
+  if(!need) return {text:'Товары в пути покрывают потребность; проверьте срок прибытия',level:'acc'};
+  const lotTxt = lot > need ? `${num(lot)} шт — кратно партии (потребность ${num(need)} шт)` : `${num(lot)} шт на ${T} дн.`;
+  const reason = !(s.cost.v > 0) ? 'нет себестоимости' : !s.profitKnown || !(s.netQty > 0) ? 'прибыль не подтверждена' : s.profit <= 0 ? 'товар убыточен' : s.abcProfit === 'C' ? 'группа C по прибыли' : '';
+  if(reason) return {text:`На проверку: ${reason}; расчёт ${lotTxt}`,level:'warn',need,lot};
+  return {text:`Пора поставлять: ${lotTxt}; проверьте срок прибытия`,level:'neg',need,lot};
 }
 
 /* ---------- Воронка и точки роста (отклонение от медианы каталога) ----------
@@ -1774,7 +1782,7 @@ function buildInsights(M) {
     const soon = M.stock.filter(s => s.stock.status === 'crit');
     out.push(soon.length
       ? { cls: 'neg', html: `<b>${nTov(soon.length)}</b> ${plural(soon.length, 'закончится', 'закончатся', 'закончатся')} меньше чем через ${set.stockCrit} дн.: ${soon.slice(0, 3).map(s => '«' + esc(short(s.name)) + '»').join(', ')}${soon.length > 3 ? ' и другие' : ''}.` }
-      : { cls: 'pos', html: `Ни один товар не закончится в ближайшие ${set.stockCrit} дн.` });
+      : M.stock.some(s=>['unknown','stale'].includes(s.stock.status)) ? {cls:'warn',html:'По части товаров прогноз остатков недоступен — обновите данные.'} : { cls: 'pos', html: `По доступным данным нет риска обнуления в ближайшие ${set.stockCrit} дн.` });
   } else out.push({ cls: '', html: '<span class="muted">Прогноз обнуления остатков появится после загрузки отчёта «Управление остатками».</span>' });
   if (M.have.adExpenses && T.drr != null) {
     const d = T.drr * 100;
@@ -2098,11 +2106,12 @@ function moneyOf(M) {
 function purchasePlan(M) {
   const rows = (M.stock || []).filter(s => s.stock.advice.lot > 0).map(s => {
     const a = s.stock.advice, c = s.cost.v;
-    return { s, need: a.need, lot: a.lot, must: a.level === 'neg', cost: c, total: c != null ? c * a.lot : null, lasts: s.stock.vel > 0 ? Math.floor((s.stock.available + s.stock.inbound + a.lot) / s.stock.vel) : null };
+    return { s, need: a.need, lot: a.lot, must: a.level === 'neg', cost: c > 0 ? c : null, total: c > 0 ? c * a.lot : null, lasts: s.stock.vel > 0 ? Math.floor((s.stock.available + s.stock.inbound + a.lot) / s.stock.vel) : null };
   });
   // Товары с малым остатком, которым поставка не нужна: её уже покрывают товары в пути
   const covered = (M.stock || []).filter(s => s.stock.advice.level === 'acc');
-  return { must: rows, covered, total: sum(rows, r => r.total || 0), qty: sum(rows, r => r.lot), noCost: rows.filter(r => r.cost == null) };
+  const must=rows.filter(r=>r.must), review=rows.filter(r=>!r.must), blocked=(M.stock||[]).filter(s=>s.stock.advice.blocked);
+  return {must,review,blocked,covered,total:sum(must,r=>r.total),reviewTotal:sum(review,r=>r.total||0),qty:sum(must,r=>r.lot),noCost:rows.filter(r=>r.cost==null),incomplete:!M.have.stock||blocked.length>0||review.length>0};
 }
 function closingPanel(M) {
   const fmt=v=>ok(v)?(Math.abs(v)<.005?0:v).toLocaleString('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2})+' ₽':'—';
@@ -2381,7 +2390,7 @@ function renderFinance() {
   const base = full.length ? full : months.slice(-1);
   const avgIn = base.length ? sum(base, m => m.F.afterTax) / base.length : null;
   const other = sum(set.otherCosts, c => +c.v || 0);
-  const left = avgIn != null ? avgIn - P.total - other : null;
+  const left = avgIn != null && !P.incomplete ? avgIn - P.total - other : null;
   const periodName = S.period === 'all' ? 'все загруженные месяцы' : monthLabel(S.period).toLowerCase();
   const taxRate = set.rates.tax;
 
@@ -2464,7 +2473,7 @@ function renderFinance() {
     { key: 'name', label: 'Товар', sticky: 1, val: r => r.s.name, cell: r => nameCell(r.s) },
     { key: 'abc', label: 'ABC', title: 'Группа C — небольшой вклад в прибыль (или выручку): пополняйте, если товар нужен в ассортименте', val: r => r.s.abcProfit || r.s.abcRevenue || null, fmt: v => v === 'C' ? '<span class="pill warn" title="Небольшой вклад в прибыль — пополняйте, если товар нужен в ассортименте">C</span>' : v || '—' },
     { key: 'avail', label: 'Остаток + в пути', num: 1, val: r => r.s.stock.available + r.s.stock.inbound, fmt: v => num(v) },
-    { key: 'vel', label: 'Продаж в день', num: 1, val: r => r.s.stock.vel, fmt: v => num(v, 2) },
+    { key: 'vel', label: 'Скорость, шт/день', num: 1, val: r => r.s.stock.vel, fmt: v => num(v, 2) },
     { key: 'days', label: 'Хватит, дн.', num: 1, val: r => r.s.stock.days, fmt: v => ok(v) ? num(v) : '—' },
     { key: 'need', label: `Нужно на ${set.supplyDays} дн.`, num: 1, val: r => r.need, fmt: v => num(v) },
     { key: 'lot', label: 'Заказать, шт', num: 1, val: r => r.lot, fmt: (v, r) => `<b>${num(v)}</b>` },
@@ -2473,24 +2482,26 @@ function renderFinance() {
     { key: 'lasts', label: 'Запаса хватит, дн.', num: 1, title: 'На сколько дней хватит остатка вместе с поставкой при текущей скорости продаж', val: r => r.lasts, fmt: v => ok(v) ? num(v) : '—' }];
   const buy = `<div class="panel"><div class="panel-head"><h2>Закупка товара</h2><p>Товары, которым пора поставка (остатка меньше чем на ${set.stockWarn} дн.). Количество = продажи в день × ${set.supplyDays} дн. − остаток − в пути, округлённое вверх до кратного ${num(set.minLot)} шт (не меньше одной партии). Сумма — по себестоимости.</p></div>
     ${form}<div style="margin-top:14px">
-    ${!M.have.stock ? stub('Нет данных об остатках — закупку посчитать не из чего.') : !P.must.length ? stub('Сейчас поставка не нужна ни одному товару.') : `
+    ${!M.have.stock ? stub('Нет данных об остатках — закупку посчитать не из чего.') : !P.must.length ? stub('Нет подтверждённых рекомендаций к закупке.') : `
       <div class="bigpair" style="margin-bottom:14px"><div><div class="small muted">Закупка: ${nTov(P.must.length)}, ${num(P.qty)} шт</div><div class="v">${rub(P.total)}</div></div>
         <div><div class="small muted">${P.noCost.length ? 'Без себестоимости — не в сумме' : 'Себестоимость'}</div><div class="v ${P.noCost.length ? 'warn' : 'pos'}">${P.noCost.length ? nTov(P.noCost.length) : 'известна у всех'}</div></div></div>
       ${table('finBuy', pcols, P.must, { sort: { key: 'total', dir: -1 } })}`}
-    ${P.covered.length ? `<p class="small muted" style="margin-top:10px">Остатка мало, но закупка не нужна — товары в пути покрывают ${set.supplyDays} дн. продаж: ${P.covered.map(s => esc(short(s.name, 40)) + ` (${num(s.stock.inbound)} шт в пути)`).join(', ')}.</p>` : ''}
+    ${P.review.length ? `<h3>Условные закупки — вручную проверить</h3><p class="small muted">Не входят в основной бюджет. Известная стоимость: ${rub(P.reviewTotal)}; без себестоимости: ${P.noCost.length}.</p>${table('finBuyReview',pcols,P.review,{sort:{key:'total',dir:-1}})}` : ''}
+    ${P.blocked.length ? `<p class="warn">Недостаточно данных для расчёта: ${P.blocked.map(s=>esc(short(s.name,40))+' — '+esc(s.stock.advice.text)).join('; ')}.</p>` : ''}
+    ${P.covered.length ? `<p class="small muted" style="margin-top:10px">Товары в пути покрывают расчётную потребность (проверьте сроки прибытия) — на ${set.supplyDays} дн. продаж: ${P.covered.map(s => esc(short(s.name, 40)) + ` (${num(s.stock.inbound)} шт в пути)`).join(', ')}.</p>` : ''}
     </div></div>`;
 
   // --- 5. Бюджет ---
   const ocRows = set.otherCosts.map((c, i) => `<tr><td><input type="text" data-oc="${i}" data-f="name" value="${esc(c.name)}" placeholder="Например, упаковка или зарплата" style="width:100%;min-width:180px"></td><td class="num"><input type="number" min="0" step="100" data-oc="${i}" data-f="v" value="${c.v ?? ''}" style="width:120px"></td><td><button class="btn small danger" data-oc-del="${i}" aria-label="Удалить">×</button></td></tr>`).join('');
   const baseName = base.map(m => monthLabel(m.k).toLowerCase()).join(', ');
-  const verdict = left == null ? stub('Нет данных о продажах ни за один месяц.')
+  const verdict = P.incomplete ? stub('Бюджет неполный: уточните остатки, товары в пути и условные закупки.') : left == null ? stub('Нет данных о продажах ни за один месяц.')
     : `<p style="margin-top:12px">${left >= 0
       ? `<span class="pill pos">хватает</span> После закупки и других расходов остаётся <b>${rub(left)}</b> в месяц.`
       : `<span class="pill neg">не хватает</span> Денег от Ozon за месяц не хватает на закупку и другие расходы: нужно ещё <b>${rub(-left)}</b>. Можно растянуть закупку на 2 месяца, начать с товаров группы A или взять меньше позиций.`}</p>`;
   const budget = `<div class="panel"><div class="panel-head"><h2>Бюджет</h2><p>Хватит ли денег от Ozon на закупку и остальные расходы. Приход — в среднем за ${base.length > 1 ? `${base.length} последних полных месяца` : 'месяц'} (${esc(baseName || '—')}).</p></div>
     <div class="grid2"><div class="tbl"><table><tbody>
       ${line('Приходит в месяц', avgIn != null ? rub(avgIn) : '—', '', 'доходы минус удержания Ozon, реклама и налог')}
-      ${line('− Закупка товара', rub(-P.total), 'neg', P.must.length ? `${num(P.qty)} шт${P.noCost.length ? `; без себестоимости и не в сумме: ${nTov(P.noCost.length)}` : ''}` : 'сейчас не нужна')}
+      ${line('− Рекомендуемая закупка', P.must.length||!P.incomplete ? rub(-P.total) : '—', 'neg', P.must.length ? `${num(P.qty)} шт${P.noCost.length ? `; без себестоимости и не в сумме: ${nTov(P.noCost.length)}` : ''}` : P.incomplete ? 'расчёт неполный' : 'нет подтверждённой потребности')}
       ${line('− Другие расходы', rub(-other), 'neg', set.otherCosts.length ? 'в месяц, из списка справа' : 'добавьте справа')}
       ${line('<b>= Остаётся</b>', left != null ? `<b class="${left < 0 ? 'neg' : 'pos'}">${rub(left)}</b>` : '—')}
     </tbody></table>${verdict}</div>
@@ -2673,7 +2684,7 @@ function renderToday() {
       ${goalRow(`Кампании с ДРР выше ${G.campBad}% две недели подряд`, camps.length ? num(campBad2.length) : 'нет данных', '0', camps.length ? !campBad2.length : null)}
       ${goalRow('Товары в минусе', num(minus.length), '0', P7.partial ? null : !minus.length)}
       ${goalRow('Расходы SKU без продаж', rub(deadLoss) + ' за 7 дней', '0', deadLoss <= 0)}
-      ${goalRow('Товары с остатком меньше 7 дней', num(crit.length), '0', !crit.length)}
+      ${goalRow('Товары с критическим остатком', num(crit.length), '0', !S.model.have.stock||S.model.stock.some(s=>['unknown','stale'].includes(s.stock.status)) ? null : !crit.length)}
       ${goalRow(`Чистая прибыль за 7 дней${M7.taxSet ? ' после налога' : ''}`, rub(P7.profit), 'в плюсе', P7.partial || P7.profit == null ? null : P7.profit > 0)}
     </tbody></table></div>
     <div class="form-row" style="margin-top:12px">
@@ -3010,30 +3021,35 @@ function renderStock() {
   const buckets = [['до 7', 0, 7], ['7–14', 7, 14], ['14–30', 14, 30], ['30–60', 30, 60], ['больше 60', 60, Infinity]];
   const bc = buckets.map(([, a, b]) => list.filter(s => s.stock.days != null && s.stock.days >= a && s.stock.days < b).length);
   const soon = list.filter(s => s.stock.status!=='archived' && s.stock.days != null).sort((a, b) => a.stock.days - b.stock.days).slice(0, 8);
-  const statusPill = st => ({ archived:'<span class="pill gray">снят с поставок</span>', crit: '<span class="pill neg">критично</span>', warn: '<span class="pill warn">внимание</span>', ok: '<span class="pill pos">в норме</span>', nosales: '<span class="pill gray">нет продаж</span>', unknown: '<span class="pill gray">нет данных</span>' }[st]);
+  const statusPill = st => ({ archived:'<span class="pill gray">снят с поставок</span>', crit: '<span class="pill neg">критично</span>', warn: '<span class="pill warn">внимание</span>', ok: '<span class="pill pos">в норме</span>', nosales: '<span class="pill gray">нет продаж</span>', unknown: '<span class="pill gray">нет данных</span>', stale:'<span class="pill warn">устарело</span>', excess:'<span class="pill warn">избыток</span>' }[st]);
   el.innerHTML = `<div class="stack">
-    <div class="panel"><div class="panel-head"><h2>Остатки на ${isoToRu(M.stockDate)}</h2><p>Скорость продаж — среднесуточные продажи за 28 дней из отчёта Ozon; если её нет — по продажам за выбранный период.</p></div>
+    <div class="panel"><div class="panel-head"><h2>Остатки на ${isoToRu(M.stockDate)}</h2><p>Прогноз только по свежему срезу (сегодня, Москва) и скорости за 28 дней. API использует заказанные, а не выкупленные штуки; исторические продажи не заменяют актуальную скорость. Срок доставки в пути нужно проверить отдельно. Дата Excel без даты отчёта берётся из даты изменения файла.</p></div>
       <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
         <div><div class="small muted">Критично, меньше ${set.stockCrit} дн.</div><div style="font-size:28px;font-weight:600" class="${cnt('crit') ? 'neg' : ''}">${cnt('crit')}</div></div>
         <div><div class="small muted">Внимание, ${set.stockCrit}–${set.stockWarn} дн.</div><div style="font-size:28px;font-weight:600" class="${cnt('warn') ? 'warn' : ''}">${cnt('warn')}</div></div>
         <div><div class="small muted">В норме</div><div style="font-size:28px;font-weight:600">${cnt('ok')}</div></div>
-        <div><div class="small muted">Без продаж</div><div style="font-size:28px;font-weight:600" class="muted">${cnt('nosales') + cnt('unknown')}</div></div>
+        <div><div class="small muted">Без продаж</div><div style="font-size:28px;font-weight:600" class="muted">${cnt('nosales')}</div></div>
+        <div><div class="small muted">Нет данных / устарело</div><div style="font-size:28px;font-weight:600" class="warn">${cnt('unknown')+cnt('stale')}</div></div>
+        <div><div class="small muted">Запас более 60 дней</div><div style="font-size:28px;font-weight:600">${cnt('excess')}</div></div>
       </div><div style="margin-top:16px">${form}</div></div>
     <div class="grid2">
       <div class="panel"><div class="panel-head"><h2>Сколько дней хватит остатка</h2></div><div class="chartbox short"><canvas id="chStock"></canvas></div></div>
       <div class="panel"><div class="panel-head"><h2>Ближе всего к обнулению</h2></div>
-        ${soon.length ? `<ol class="insights">${soon.map(s => `<li class="${s.stock.status === 'crit' ? 'neg' : s.stock.status === 'warn' ? 'warn' : 'pos'}"><span><span style="display:flex;justify-content:space-between;gap:12px"><span>${esc(short(s.name, 50))}</span><b style="white-space:nowrap">${s.stock.days} дн.</b></span><span class="small muted">арт. ${esc(s.article || '—')}, ${num(s.stock.available)} шт, обнулится ~${isoToRu(s.stock.runOut)}</span></span></li>`).join('')}</ol>` : stub('Нет товаров с продажами.')}</div>
+        ${soon.length ? `<ol class="insights">${soon.map(s => `<li class="${s.stock.status === 'crit' ? 'neg' : s.stock.status === 'warn' ? 'warn' : 'pos'}"><span><span style="display:flex;justify-content:space-between;gap:12px"><span>${esc(short(s.name, 50))}</span><b style="white-space:nowrap">${s.stock.days} дн.</b></span><span class="small muted">арт. ${esc(s.article || '—')}, ${num(s.stock.available)} шт, обнулится ~${isoToRu(s.stock.runOut)}</span></span></li>`).join('')}</ol>` : stub('Нет достоверного прогноза обнуления.')}</div>
     </div>
-    <div class="panel"><div class="panel-head"><h2>Планирование поставок</h2><p>Правило: если остатка хватит меньше чем на ${set.stockWarn} дн. и товар не в группе C по прибыли (или по выручке, если прибыль не посчитана) — пора поставлять. Объём = скорость × ${set.supplyDays} дн. − остаток − товары в пути, округлённое вверх до кратного ${num(set.minLot)} шт (минимальная партия). Сумма закупки — во вкладке <button class="linkbtn" data-goto-tab="finance">«Финансы и закупки»</button>.</p></div>
+    <div class="panel"><div class="panel-head"><h2>Планирование поставок</h2><p>Правило: если остатка хватит меньше чем на ${set.stockWarn} дн. и товар прибыльный, с известной себестоимостью и не группы C — рекомендован к закупке. Прибыль и ABC относятся к выбранному финансовому периоду; остальные расчёты условные. Объём = скорость × ${set.supplyDays} дн. − остаток − товары в пути, округлённое вверх до кратного ${num(set.minLot)} шт (минимальная партия). Сумма закупки — во вкладке <button class="linkbtn" data-goto-tab="finance">«Финансы и закупки»</button>.</p></div>
       ${table('stock', [
         { key: 'name', label: 'Товар', sticky: 1, val: s => s.name, cell: nameCell },
         { key:'archive',label:'Без закупки',val:s=>s.stock.status==='archived'?1:0,cell:s=>`<td><input type="checkbox" aria-label="Исключить из закупок ${esc(s.name||s.sku)}" data-archive-sku="${s.sku}" ${s.stock.status==='archived'?'checked':''}></td>` },
         { key: 'avail', label: 'Остаток, шт', num: 1, val: s => s.stock.available, fmt: v => num(v) },
         { key: 'in', label: 'В пути, шт', num: 1, val: s => s.stock.inbound, fmt: v => num(v) },
-        { key: 'vel', label: 'Продаж в день', num: 1, val: s => s.stock.vel, fmt: v => num(v, 2) },
+        { key: 'vel', label: 'Скорость, шт/день', num: 1, val: s => s.stock.vel, fmt: v => num(v, 2) },
+        { key: 'source', label: 'Источник скорости', val: s=>s.stock.velSrc, fmt:v=>esc(v||'—') },
+        { key: 'value', label: 'Стоимость остатка, ₽', num:1, val:s=>s.stock.value, fmt:v=>ok(v)?rub(v):'—' },
+        { key: 'excess', label: 'Избыток свыше 60 дн., шт', num:1, val:s=>s.stock.excess, fmt:v=>num(v) },
         { key: 'days', label: 'Хватит, дн.', num: 1, val: s => s.stock.days, fmt: v => ok(v) ? num(v) : '—' },
         { key: 'date', label: 'Обнулится', num: 1, val: s => s.stock.runOut, fmt: v => v ? isoToRu(v) : '—' },
-        { key: 'status', label: 'Статус', val: s => ({ crit: 0, warn: 1, ok: 2, nosales: 3, unknown: 4, archived:5 })[s.stock.status], fmt: (v, s) => statusPill(s.stock.status) },
+        { key: 'status', label: 'Статус', val: s => ({ crit: 0, warn: 1, ok: 2, nosales: 3, unknown: 4, stale:5, excess:6, archived:7 })[s.stock.status], fmt: (v, s) => statusPill(s.stock.status) },
         { key: 'abc', label: 'ABC', val: s => s.abcProfit || s.abcRevenue || null, fmt: v => v || '—' },
         { key: 'liq', label: 'Статус Ozon', val: s => s.stock.liquidity || null, fmt: v => esc(v || '—') },
         { key: 'fee', label: 'Плата за размещение в день', num: 1, val: s => s.stock.fee, fmt: v => v ? rub(v) : '—' },
