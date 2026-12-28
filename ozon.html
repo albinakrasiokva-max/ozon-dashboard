@@ -985,7 +985,18 @@ function monthAudit(api,excel){
   }
   if(!centsEqual(unknownBuy,a.income?.buyout||0))return fail('Общие выкупы не совпадают.');
   const copy=JSON.parse(JSON.stringify(api));
-  const rows=[];
+  const rows=[], feeRows=[];
+  const feeKeys=['commission','acquiring','logistics','storage','penalties','other'];
+  const auditFees=(sku,old,fresh,target)=>{
+    const apiFees=Object.fromEntries(feeKeys.map(k=>[k,old?.[k]??0]));
+    const excelFees=Object.fromEntries(feeKeys.map(k=>[k,fresh?.[k]??0]));
+    const valid=[...Object.values(apiFees),...Object.values(excelFees)].every(Number.isFinite);
+    const equal=valid&&Math.round(total(apiFees)*100)===Math.round(total(excelFees)*100);
+    feeRows.push({sku,api:apiFees,excel:excelFees,equal});
+    // Расходы рекламы не трогаем: их привязка к SKU уже сверена с Performance.
+    // Переклассификация допустима лишь при равенстве итоговых удержаний именно этого SKU.
+    if(equal)Object.assign(target,excelFees);
+  };
   for(const sku of new Set([...Object.keys(a.items),...Object.keys(e.items),...Object.keys(buy)])){
     const old=a.items[sku]||newAccItem(+sku), fresh=e.items[sku]||newAccItem(+sku);
     const b=buy[sku]||{qty:0,amount:0}, x=old.sold, y=fresh.sold;
@@ -994,16 +1005,19 @@ function monthAudit(api,excel){
     if(![x,y].every(s=>s&&Object.values(s).every(Number.isFinite))||![y.soldQty,y.retQty].every(q=>Number.isSafeInteger(q)&&q>=0))return fail('Некорректные данные продажи: SKU '+sku);
     if(!centsEqual(net(x)+points(x)-b.amount,net(y)+points(y)))return fail('Цена продавца с корректировками не совпадает: SKU '+sku);
     const target=copy.data.items[sku]||=newAccItem(+sku);
-    // Only replace sales/returns fields. API fees, already allocated ads,
-    // compensation and buyouts remain intact; the net of revenue + points is invariant.
+    target.fees||=blankFees();
+    auditFees(sku,old.fees,fresh.fees,target.fees);
+    // Реализация и количество сверяются независимо; выкупы и реклама сохраняются.
     target.sold={...y,soldQty:y.soldQty+b.qty,soldAmt:Math.round((y.soldAmt+b.amount)*100)/100};
     rows.push({sku,rawQty:x.soldQty-x.retQty,qty:target.sold.soldQty-target.sold.retQty,
       rawIncome:net(x),income:net(target.sold),adjustment:points(x)-points(y),buyout:b.amount});
   }
   const sellerTotal=o=>sum(vals(o.items),it=>it.sold.soldAmt-it.sold.retAmt+it.sold.soldLoyal-it.sold.retLoyal);
   if(!centsEqual(sellerTotal(a),sellerTotal(copy.data)))return fail('Итог цены продавца не совпадает после сверки.');
+  copy.data.unassigned||=blankFees();
+  auditFees('Без SKU',a.unassigned,e.unassigned,copy.data.unassigned);
   copy.data.hasSales=vals(copy.data.items).some(it=>it.sold.soldQty>0);
-  return {ds:copy,rows,verified:true};
+  return {ds:copy,rows,feeRows,feesVerified:feeRows.every(r=>r.equal),verified:true};
 }
 async function loadMonthAudit(file){
   try{
@@ -1015,7 +1029,7 @@ async function loadMonthAudit(file){
     const check=monthAudit(api,ds);
     if(!check.verified)throw new UserError(check.reason);
     monthAudits[compareAuditKey(ds.period)]=ds;LS.set('monthAudits',monthAudits);
-    recomputeAll();toast('Начисления сверены с Excel. Выкупы и расходы API сохранены.','ok');
+    recomputeAll();toast(check.feesVerified?'Доход и удержания сверены с Excel. Реклама и выкупы API сохранены.':'Доход сверён. Для части удержаний сохранены данные API — смотрите расхождения.','ok');
   }catch(e){toast(e.message,'err');}
 }
 function compareFinanceCheck(api,excel){
@@ -1401,9 +1415,9 @@ function buildModel(pk) {
     const candidate=monthAudits[compareAuditKey(d.period)];
     if(!candidate){M.monthAudits.push({period:d.period,reason:'Нет Excel за тот же период; данные API предварительные.'});return d;}
     const result=monthAudit(d,candidate);
-    M.monthAudits.push({period:d.period,reason:result.reason,verified:result.verified,rows:result.rows,fileName:candidate.fileName});
+    M.monthAudits.push({period:d.period,reason:result.reason,verified:result.verified,rows:result.rows,feeRows:result.feeRows,feesVerified:result.feesVerified,fileName:candidate.fileName});
     if(!result.verified){M.notes.push('Сверка начислений: '+result.reason);return d;}
-    M.notes.push('Доход и количество сверены с Excel за '+isoToRu(d.period.from)+'–'+isoToRu(d.period.to)+'. Расходы и выкупы из API сохранены.');
+    M.notes.push('Доход и количество сверены с Excel за '+isoToRu(d.period.from)+'–'+isoToRu(d.period.to)+'. Удержания уточнены только при равенстве итогов по SKU; реклама и выкупы из API сохранены.');
     return result.ds;
   });
   const acc=auditedSources.map(d=>{
@@ -1416,9 +1430,17 @@ function buildModel(pk) {
     M.notes.push(...result.panel.notes);
     if(d!==raw){
       const audited=JSON.parse(JSON.stringify(result.ds));
+      const feeDelta=(dst,after,before)=>{
+        for(const k of ['commission','acquiring','logistics','storage','penalties','other'])
+          dst[k]=(dst[k]||0)+(after?.[k]||0)-(before?.[k]||0);
+      };
       for(const [sku,it] of Object.entries(d.data.items)){
-        (audited.data.items[sku]||=newAccItem(+sku)).sold={...it.sold};
+        const dst=audited.data.items[sku]||=newAccItem(+sku);
+        dst.sold={...it.sold};
+        feeDelta(dst.fees,it.fees,raw.data.items[sku]?.fees);
       }
+      audited.data.unassigned||=blankFees();
+      feeDelta(audited.data.unassigned,d.data.unassigned,raw.data.unassigned);
       audited.data.hasSales=d.data.hasSales;
       return audited;
     }
@@ -2098,11 +2120,12 @@ function monthlyAuditPanel(M){
   if(!M.monthAudits?.length)return '';
   const rows=M.monthAudits.map(a=>{
     const key=compareAuditKey(a.period), r=a.rows||[], label=isoToRu(a.period.from)+'–'+isoToRu(a.period.to);
-    return `<div style="margin-top:10px"><b>${esc(label)}</b> — ${a.verified?'<span class="pos">Сверено с Excel</span>':'<span class="warn">'+esc(a.reason||'Не сверено')+'</span>'}
+    return `<div style="margin-top:10px"><b>${esc(label)}</b> — ${a.verified?(a.feesVerified?'<span class="pos">Доход и удержания сверены</span>':'<span class="warn">Доход сверён, есть расхождения удержаний</span>'):'<span class="warn">'+esc(a.reason||'Не сверено')+'</span>'}
       ${a.verified?`<p class="small muted">${esc(a.fileName||'Excel')} · до/после сверки: доход по SKU (без общих компенсаций) ${rub(sum(r,x=>x.rawIncome),2)} → ${rub(sum(r,x=>x.income),2)}, реализовано ${sum(r,x=>x.rawQty)} → ${sum(r,x=>x.qty)} шт.; изменение учёта корректировок ${rub(sum(r,x=>x.adjustment),2)}. Выкупы по SKU сохранены: ${rub(sum(r,x=>x.buyout),2)}.</p><details><summary>Доход и количество по SKU</summary><div class="tbl"><table><thead><tr><th>SKU</th><th>Доход API</th><th>Доход после сверки</th><th>Шт. API</th><th>Шт. после сверки</th></tr></thead><tbody>${r.map(x=>`<tr><td>${esc(x.sku)}</td><td class="num">${rub(x.rawIncome,2)}</td><td class="num">${rub(x.income,2)}</td><td class="num">${num(x.rawQty)}</td><td class="num">${num(x.qty)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
+      ${a.verified&&a.feeRows?.length?`<details><summary>Удержания API → Excel по SKU (без рекламы и подписки)</summary><div class="tbl"><table><thead><tr><th>SKU</th><th>Комиссия</th><th>Эквайринг</th><th>Логистика</th><th>Хранение</th><th>Штрафы</th><th>Прочее / пересчёт услуг</th><th>Результат</th></tr></thead><tbody>${a.feeRows.map(x=>`<tr><td>${esc(x.sku)}</td>${['commission','acquiring','logistics','storage','penalties','other'].map(k=>`<td class="num">${rub(x.api[k],2)} → ${rub(x.excel[k],2)}</td>`).join('')}<td>${x.equal?'Уточнено':'Расхождение — API сохранён'}</td></tr>`).join('')}</tbody></table></div><p class="small muted">Положительные суммы — расходы, отрицательные — возвраты и корректировки. Если итог по SKU не совпадает, его категории не заменяются.</p></details>`:''}
       ${monthAudits[key]?'<button class="btn small" data-month-audit-clear="'+esc(key)+'">Отменить сверку</button>':''}</div>`;
   }).join('');
-  return `<div class="panel"><div class="panel-head"><h2>Сверка начислений API и Excel</h2><p>При точном совпадении периода, сумм начислений, рекламы, подписки и цены продавца по SKU используем доход и количество из Excel. Расходы и выкупы остаются из API; неразнесённые расходы пересчитываются пропорционально уточнённой выручке. Резерв на налог — управленческая оценка, не налоговая декларация. При обновлении периода сверка не переносится автоматически.</p></div><button class="btn" id="monthAuditChoose">Загрузить Excel для сверки</button><input type="file" id="monthAuditInput" accept=".xlsx,.xls" hidden>${rows}<p class="small muted">Сверка хранится только в этом браузере, не изменяет API, закрывающие документы или данные сервера.</p></div>`;
+  return `<div class="panel"><div class="panel-head"><h2>Сверка начислений API и Excel</h2><p>При точном совпадении периода, сумм начислений, рекламы, подписки и цены продавца по SKU используем доход и количество из Excel. Категории удержаний уточняются по Excel только при совпадении суммарных нерекламных удержаний по каждому SKU. Реклама, подписка и выкупы остаются из API; общие расходы распределяются пропорционально уточнённой выручке. Резерв на налог — управленческая оценка, не налоговая декларация. При обновлении периода сверка не переносится автоматически.</p></div><button class="btn" id="monthAuditChoose">Загрузить Excel для сверки</button><input type="file" id="monthAuditInput" accept=".xlsx,.xls" hidden>${rows}<p class="small muted">Сверка хранится только в этом браузере, не изменяет API, закрывающие документы или данные сервера.</p></div>`;
 }
 // Premium: расчёт только по финансовому окну, без изменения подписки или серверных данных.
 function premiumPeriod(M,F){
@@ -2113,7 +2136,7 @@ function premiumPeriod(M,F){
   const intervals=datasetsFor('accruals',M.pk).map(d=>d.period).sort((a,b)=>String(a?.from).localeCompare(String(b?.from)));
   if(!intervals.length||intervals.some((p,i)=>!p?.from||!p?.to||p.from>p.to||p.from<monthStart(M.pk)||p.to>monthEnd(M.pk)||(i&&p.from<=intervals[i-1].to))||
      intervals[0].from!==r.from||intervals.at(-1).to!==r.to||r.days!==daysIncl(r.from,r.to)||intervals.reduce((n,p)=>n+daysIncl(p.from,p.to),0)!==r.days)return {error:'Отчёты не дают единого непересекающегося покрытия периода. Сверьте даты начислений.'};
-  return {from:r.from,to:r.to,days:r.days,q,income:F.income,profit:F.profit,subscription:F.subscription,ads:F.ads,monthDays:daysInMonth(M.pk),audit:(M.monthAudits||[]).some(a=>!a.verified)};
+  return {from:r.from,to:r.to,days:r.days,q,income:F.income,profit:F.profit,subscription:F.subscription,ads:F.ads,monthDays:daysInMonth(M.pk),audit:(M.monthAudits||[]).some(a=>!a.verified||!a.feesVerified)};
 }
 function calculatePremiumForecast(p,v){
   if(p.error)return {error:p.error};
@@ -2793,7 +2816,7 @@ function renderUnitsTable() {
     { key: 'comm', label: '− Комиссия', ...minus('comm') },
     { key: 'tax', label: '− Налог', ...minus('tax'), title: S.model.taxSet ? '' : 'Ставка налога не задана' },
     { key: 'retpen', label: '− Возвраты и штрафы', ...minus('retpen') },
-    { key: 'other', label: '− Прочее и подписки', ...minus('other') },
+    { key: 'other', label: '− Прочее (с пересчётом) и подписки', ...minus('other') },
     { key: 'ppu', label: '= Прибыль/шт', num: 1, val: s => s.ppu, cell: s => `<td class="num">${s.profitKnown ? `<b class="${s.ppu < 0 ? 'neg' : 'pos'}">${rub(s.ppu, 2)}</b>` : whyNot(s)}</td>` },
     { key: 'margin', label: 'Маржа', num: 1, val: s => s.margin, fmt: (v, s) => s.profitKnown ? pct(v) : '—' },
     { key: 'roi', label: 'ROI', num: 1, val: s => s.roi, fmt: (v, s) => s.profitKnown ? pct(v, 0) : '—' },
@@ -2837,7 +2860,7 @@ function renderProductsTable() {
     { key: 'tax', label: 'Налоги', num: 1, val: s => s.tax, fmt: v => M.taxSet ? rub(v) : '<span class="faint" title="Ставка налога не задана">—</span>' },
     { key: 'pen', label: 'Штрафы', num: 1, val: s => s.fees.penalties, fmt: (v, s) => s.accr ? rub(v) : '<span class="faint" title="Штрафы есть только в отчёте по начислениям">—</span>' },
     { key: 'ret', label: 'Возвраты', num: 1, val: s => s.returns, fmt: (v, s) => `${rub(v)}${s.retQty ? `<div class="small faint">${s.retQty} шт</div>` : ''}` },
-    { key: 'other', label: 'Прочие', num: 1, val: s => s.fees.other, fmt: fee() },
+    { key: 'other', label: 'Прочие и пересчёт услуг', num: 1, val: s => s.fees.other, fmt: fee() },
     { key: 'profit', label: 'Прибыль', num: 1, val: s => s.profit, cell: s => `<td class="num">${s.profitKnown ? `<b class="${s.profit < 0 ? 'neg' : ''}">${rub(s.profit)}</b>` : whyNot(s)}</td>` },
     { key: 'ppu', label: 'Прибыль/шт', num: 1, val: s => s.ppu, fmt: v => signed(v) },
     { key: 'roi', label: 'ROI', num: 1, val: s => s.roi, fmt: v => pct(v, 0) },
@@ -3239,7 +3262,7 @@ function priceTrendMarkup(history,sku){
 }
 function calculatePriceScenario(v){
   const fields=['income','cost','logistics','storage','returns','other','premium','extraAds','commission','points','acquiring','tax','ozzRate','ozzShare','ozzBase','targetProfit','targetMargin'];
-  for(const k of fields){if(typeof v[k]!=='number'||!Number.isFinite(v[k])||(k!=='points'&&v[k]<0))return {error:'Заполните все параметры числами. Только корректировки баллов могут быть отрицательными.'};}
+  for(const k of fields){if(typeof v[k]!=='number'||!Number.isFinite(v[k])||(!['points','other'].includes(k)&&v[k]<0))return {error:'Заполните все параметры числами. Отрицательными могут быть зачёт баллов и прочие расходы за вычетом пересчётов услуг.'};}
   if(v.income<=0||['commission','acquiring','tax','ozzRate','ozzShare'].some(k=>v[k]>100)||v.targetMargin>=100)return {error:'Проверьте доход и процентные ставки.'};
   const ozz=v.ozzRate/100*v.ozzShare/100*v.ozzBase/100;
   const rate=v.commission/100+v.acquiring/100+v.tax/100+ozz;
@@ -3265,7 +3288,7 @@ function priceScenarioSeed(s,taxRate){
   const premium=hasFees?positive(s.subscription/s.soldQty):null;
   // В модели начислений s.fees.commission уже уменьшена на s.points.
   // Восстанавливаем комиссию до зачёта баллов, затем добавляем баллы ровно один раз.
-  return {income:amount,cost:positive(s.cost?.v),logistics:u?positive(u.log):null,storage:u?positive(u.stor):null,returns:u&&Number.isFinite(u.retpen)?positive(Math.max(0,u.retpen)):null,other:u&&premium!==null?positive(u.other-s.subscription/s.soldQty):null,premium,extraAds:0,commission:points!==null?rate(u.comm+points):null,points:signed(points),acquiring:rate(u?.acq),tax:positive(taxRate),ozzRate:6,ozzShare:100,ozzBase:100,targetProfit:50,targetMargin:15};
+  return {income:amount,cost:positive(s.cost?.v),logistics:u?positive(u.log):null,storage:u?positive(u.stor):null,returns:u&&Number.isFinite(u.retpen)?positive(Math.max(0,u.retpen)):null,other:u&&premium!==null?signed(u.other-s.subscription/s.soldQty):null,premium,extraAds:0,commission:points!==null?rate(u.comm+points):null,points:signed(points),acquiring:rate(u?.acq),tax:positive(taxRate),ozzRate:6,ozzShare:100,ozzBase:100,targetProfit:50,targetMargin:15};
 }
 function scenarioLimitLabel(r){
   return r.maxAds===null?'Нет запаса (не хватает '+rub(-r.available,2)+')':rub(r.maxAds,2);
@@ -3305,7 +3328,7 @@ function bindPriceScenario(el,active,latest,auditText){
   let saved=savedRaw&&typeof savedRaw==='object'&&!Array.isArray(savedRaw)?savedRaw:{};
   const drafts=S.ui.priceScenarioDrafts||={};
   const keys=[
-    ['income','Ожидаемый доход продавца, ₽/шт'],['cost','Себестоимость, ₽/шт'],['logistics','Логистика, ₽/шт'],['storage','Хранение, ₽/шт'],['returns','Резерв возвратов и штрафов, ₽/шт'],['other','Прочие расходы без подписки, ₽/шт'],['premium','Подписка, ₽/шт'],['extraAds','Прочая реклама (ОЗК и др.), ₽/шт'],['commission','Комиссия до зачёта баллов, %'],['points','Зачёт баллов Ozon, ₽/шт'],['acquiring','Эквайринг, %'],['tax','Налоговый резерв, %'],['ozzRate','Ставка ОЗЗ, %'],['ozzShare','Доля единиц с ОЗЗ, %'],['ozzBase','База списания ОЗЗ, % от дохода'],['targetProfit','Целевая прибыль, ₽/шт'],['targetMargin','Целевая маржа, %']
+    ['income','Ожидаемый доход продавца, ₽/шт'],['cost','Себестоимость, ₽/шт'],['logistics','Логистика, ₽/шт'],['storage','Хранение, ₽/шт'],['returns','Резерв возвратов и штрафов, ₽/шт'],['other','Прочие расходы за вычетом пересчёта услуг, ₽/шт'],['premium','Подписка, ₽/шт'],['extraAds','Прочая реклама (ОЗК и др.), ₽/шт'],['commission','Комиссия до зачёта баллов, %'],['points','Зачёт баллов Ozon, ₽/шт'],['acquiring','Эквайринг, %'],['tax','Налоговый резерв, %'],['ozzRate','Ставка ОЗЗ, %'],['ozzShare','Доля единиц с ОЗЗ, %'],['ozzBase','База списания ОЗЗ, % от дохода'],['targetProfit','Целевая прибыль, ₽/шт'],['targetMargin','Целевая маржа, %']
   ];
   const find=()=>active.find(s=>String(s.sku)===sel.value);
   if(active.some(s=>String(s.sku)===S.ui.priceScenarioSku))sel.value=S.ui.priceScenarioSku;
@@ -3322,7 +3345,7 @@ function bindPriceScenario(el,active,latest,auditText){
     <div><div class="small muted">Доход безубыточности</div><b style="font-size:20px">${money(r.breakEven)}</b></div>
     <div><div class="small muted">Доход для прибыли ${money(v.targetProfit)}</div><b style="font-size:20px">${money(r.targetIncome)}</b></div>
     <div><div class="small muted">Доход для маржи ${v.targetMargin}%</div><b style="font-size:20px">${money(r.marginIncome)}</b></div></div>
-    <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-top:18px"><div><div class="small muted">Лимит всей рекламы (обе цели)</div><b>${esc(scenarioLimitLabel(r))}</b></div><div><div class="small muted">Предельная ДРР от дохода</div><b>${r.maxDrr===null?'—':r.maxDrr.toLocaleString('ru-RU',{maximumFractionDigits:2})+'%'}</b></div><div><div class="small muted">Прибыль без Premium</div><b>${money(calculatePriceScenario({...v,premium:0}).profit)}</b></div><div><div class="small muted">Доход для обеих целей</div><b>${money(r.bothIncome)}</b></div><div><div class="small muted">Прибыль без зачёта баллов</div><b>${money(calculatePriceScenario({...v,points:0}).profit)}</b></div></div><p class="small muted">Фиксированные расходы: ${money(r.fixed)} на штуку, зачёт баллов: ${money(v.points)}. Переменные расходы: ${(r.rate*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}% дохода, в том числе ОЗЗ ${(r.ozz*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}%. Модель предполагает неизменные удельные расходы и баллы на штуку, долю оплачиваемых единиц и пропорциональные базы. Сравнение без Premium не учитывает изменение тарифов/продаж. Лимит рекламы сохраняет обе цели, ДРР рассчитана от дохода продавца. Не является точным тарифным расчётом Ozon.</p>`;
+    <div class="grid3" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-top:18px"><div><div class="small muted">Лимит всей рекламы (обе цели)</div><b>${esc(scenarioLimitLabel(r))}</b></div><div><div class="small muted">Предельная ДРР от дохода</div><b>${r.maxDrr===null?'—':r.maxDrr.toLocaleString('ru-RU',{maximumFractionDigits:2})+'%'}</b></div><div><div class="small muted">Прибыль без Premium</div><b>${money(calculatePriceScenario({...v,premium:0}).profit)}</b></div><div><div class="small muted">Доход для обеих целей</div><b>${money(r.bothIncome)}</b></div><div><div class="small muted">Прибыль без зачёта баллов</div><b>${money(calculatePriceScenario({...v,points:0}).profit)}</b></div></div><p class="small muted">Фиксированные расходы: ${money(r.fixed)} на штуку, зачёт баллов: ${money(v.points)}. Переменные расходы: ${(r.rate*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}% дохода, в том числе ОЗЗ ${(r.ozz*100).toLocaleString('ru-RU',{maximumFractionDigits:2})}%. Отрицательное прочее — исторический зачёт/пересчёт услуг, не гарантированный в будущем. Модель предполагает неизменные удельные расходы и баллы на штуку, долю оплачиваемых единиц и пропорциональные базы. Сравнение без Premium не учитывает изменение тарифов/продаж. Лимит рекламы сохраняет обе цели, ДРР рассчитана от дохода продавца. Не является точным тарифным расчётом Ozon.</p>`;
   }
   function show(reset=false){
     const s=find();if(!s)return;
@@ -3335,7 +3358,7 @@ function bindPriceScenario(el,active,latest,auditText){
     const obs=latest.get(id);
     source.innerHTML=`<p>${esc(auditText)} Комиссия до зачёта восстановлена из начислений, баллы учитываются отдельно как фиксированная сумма на штуку. Ставка комиссии не является тарифом Ozon. Налог и расходы приблизительны. Отрицательное сальдо по возвратам не прогнозируем (резерв 0). Проверьте все поля, особенно при смене цены и тарифа. Пустое поле требует ввода. ${obs?.seller!=null?'Последняя наблюдаемая цена реализации: '+rub(obs.seller,2)+' ('+esc(obs.day)+'); она не подставляется как доход автоматически.':''} Подписку можно обнулить только в сценарии её отмены. Цели 50 ₽ и 15% — редактируемые примеры. ${v.legacyCommission?'Сохранён старый сценарий: комиссия в нём уже после баллов, зачёт установлен 0 для исключения двойного учёта. Нажмите «Подставить данные периода», чтобы перейти к новой схеме.':''}</p>`;
     legacyCommission=!!v.legacyCommission;
-    inputArea.innerHTML=`<div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px">${keys.map(([k,label])=>`<label>${esc(label)}<br><input aria-label="${esc(label)}" data-scenario="${k}" type="number" ${k==='points'?'':'min="0"'} step="0.01" style="width:100%" value="${v[k]==null?'':esc(String(v[k]))}"></label>`).join('')}</div>`;
+    inputArea.innerHTML=`<div class="filters" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:12px">${keys.map(([k,label])=>`<label>${esc(label)}<br><input aria-label="${esc(label)}" data-scenario="${k}" type="number" ${['points','other'].includes(k)?'':'min="0"'} step="0.01" style="width:100%" value="${v[k]==null?'':esc(String(v[k]))}"></label>`).join('')}</div>`;
     drafts[id]=data();renderResult();
   }
   sel.addEventListener('change',()=>show());
@@ -3374,7 +3397,7 @@ function renderPrices(){
   }).join('');
   const trendSku=names.has(S.ui.filters.priceTrend)?S.ui.filters.priceTrend:active.length?String(active[0].sku):'';
   const audits=M.monthAudits||[];
-  const auditText=audits.length?(audits.every(a=>a.verified)?'Доход и количество по начислениям API сверены с Excel; расходы и выкупы из API.':'Есть несверенные начисления API. Прибыль и ориентир цены предварительные.'):'Сверка начислений API за выбранный период не подтверждена. Проверьте источники во вкладке «Финансы и закупки».';
+  const auditText=audits.length?(audits.every(a=>a.verified&&a.feesVerified)?'Доход, количество и категории удержаний сверены с Excel; реклама и выкупы из API.':'Есть несверенные начисления API. Прибыль и ориентир цены предварительные.'):'Сверка начислений API за выбранный период не подтверждена. Проверьте источники во вкладке «Финансы и закупки».';
 
   function cells(r){
     return `<td>${value(r?.day)}</td><td class="num">${money(r?.buyer)}</td><td class="num">${money(r?.seller)}</td><td class="num">${money(r?.competitor)}</td><td>${value(r?.index)}</td><td class="num">${r?.boost==null?'—':value(r.boost)+'%'}</td><td class="num">${value(r?.position)}</td>`;
