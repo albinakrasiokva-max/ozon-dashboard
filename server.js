@@ -73,7 +73,7 @@ function ozonReports() {
   const part = key => {
     const st = db.status[key] || {}, raw = db.raw[key];
     if (!on.includes(key)) return { on: false, datasets: [] };
-    return { on: true, at: st.lastOkAt || null, error: st.error || raw?.reportsError || null, datasets: raw?.reports || [] };
+    return { on: true, at: st.lastOkAt || null, error: st.error || [raw?.reportsError,raw?.analyticsError,raw?.stockError].filter(Boolean).join(' · ') || null, datasets: raw?.reports || [] };
   };
   const seller = part('ozon'), perf = part('ozonPerf');
   const ozz = perf.on ? db.raw.ozonPerf?.ozz : null;
