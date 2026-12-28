@@ -1400,7 +1400,7 @@ function newSku(sku) {
   return {
     sku: +sku, name: '', article: '', category: '',
     soldQty: 0, retQty: 0, soldAmt: 0, soldLoyal: 0, retAmt: 0, retLoyal: 0, comp: 0, inReal: false,
-    ads: { direct: 0, shared: 0, total: 0, impr: 0, clicks: 0, carts: 0, orders: 0, sales: 0, campaigns: 0 },
+    ads: { direct: 0, estimatedDirect: 0, shared: 0, total: 0, impr: 0, clicks: 0, carts: 0, orders: 0, sales: 0, campaigns: 0 },
     accr: null
   };
 }
@@ -1481,6 +1481,7 @@ function buildModel(pk) {
   }
   // --- реклама: прямые расходы по SKU и общие кампании «на все товары» ---
   M.campaigns = []; M.adsCat = { spend: 0, sales: 0, impr: 0, clicks: 0, carts: 0, orders: 0 }; M.sharedAds = 0;
+  M.adCheck = { financial: 0, performanceEstimate: 0, cpcVerified: 0, ozzVerified: 0 };
   M.adsHasCarts = ads.some(d => d.data.hasCarts);
   // Performance — статистика продвижения, не бухгалтерский источник расходов.
   const fallbackAds = new Set(ads.filter(d => !acc.some(a => overlaps(a.period, d.period))));
@@ -1491,13 +1492,17 @@ function buildModel(pk) {
   M.adsSpendOnly = ads.length > 0 && ads.every(d => d.data.spendOnly);   // реклама из начислений: только расход
   for (const d of ads) for (const c of d.data.campaigns) {
     M.campaigns.push(c);
+    if (fallbackAds.has(d)) M.adCheck.performanceEstimate += c.spend || 0;
     for (const k of Object.keys(M.adsCat)) M.adsCat[k] += c[k] || 0;
-    if (c.sku) { const s = get(c.sku); s.name ||= c.name; const a = s.ads; if (fallbackAds.has(d)) a.direct += c.spend || 0; a.impr += c.impr || 0; a.clicks += c.clicks || 0; a.carts += c.carts || 0; a.orders += c.orders || 0; a.sales += c.sales || 0; a.campaigns++; }
+    if (c.sku) { const s = get(c.sku); s.name ||= c.name; const a = s.ads; if (fallbackAds.has(d)) { a.direct += c.spend || 0; a.estimatedDirect += c.spend || 0; } a.impr += c.impr || 0; a.clicks += c.clicks || 0; a.carts += c.carts || 0; a.orders += c.orders || 0; a.sales += c.sales || 0; a.campaigns++; }
     else if (fallbackAds.has(d)) M.sharedAds += c.spend || 0;
   }
   // --- начисления: удержания Ozon по SKU и общие (без SKU) ---
   let accUnassigned = blankFees(); M.adsSubscription = 0; M.adsFromAcc = 0;
   for (const d of acc) {
+    M.adCheck.financial += sum(Object.values(d.data.items || {}), it => it.fees?.ads || 0) + sum(Object.values(d.data.adsByCamp || {})) + (d.data.adsOther || 0) + (d.data.unassigned?.ads || 0);
+    M.adCheck.cpcVerified += d.data.cpcAllocated || 0;
+    M.adCheck.ozzVerified += d.data.ozzAllocated || 0;
     for (const it of Object.values(d.data.items)) {
       const s = get(it.sku); s.name ||= it.name; s.article ||= it.article;
       s.lostQty=(s.lostQty||0)+(it.lostQty||0);
@@ -1509,7 +1514,7 @@ function buildModel(pk) {
     // Финансовые списания без SKU распределяем отдельно от статистики продвижения.
     for (const [camp, spend] of Object.entries(d.data.adsByCamp || {})) {
       // Только однозначное совпадение кампании с SKU; расход всегда из начислений.
-      const matches = ads.filter(a => overlaps(a.period, d.period)).flatMap(a => a.data.campaigns).filter(c => String(c.camp) === camp);
+      const matches = ads.filter(a => sameComparePeriod(a.period, d.period)).flatMap(a => a.data.campaigns).filter(c => String(c.camp) === camp);
       const candidates = new Set(matches.map(c => +c.sku || 0));
       if (candidates.size === 1 && !candidates.has(0)) {
         const s = get([...candidates][0]); s.ads.direct += spend || 0;
@@ -1572,6 +1577,7 @@ function buildModel(pk) {
     f.commission -= s.points;
     s.fees = f;
     s.ads.total = s.ads.direct + s.ads.shared + (f.ads || 0);
+    s.ads.financialDirect = s.ads.direct - s.ads.estimatedDirect + (f.ads || 0);
     // Налог — от доходов, как в «Финансы → Документы»: реализация минус возвраты, выкупы маркетплейсом
     // и компенсации. Баллы уменьшают комиссию; выплаты по программам партнёров включены в доход. Налог — оценочный.
     s.taxBase = Math.max(0, s.soldAmt - s.retAmt + s.comp);
@@ -1611,6 +1617,12 @@ function buildModel(pk) {
   M.unallocated.tax = Math.max(0, M.unallocated.income) * (taxRate || 0);
   M.unallocated.profit = M.unallocated.income - M.unallocated.ads - M.unallocated.subscription - M.unallocated.fees - M.unallocated.tax;
   M.totals = totalsOf(M.skus.filter(s => s.financialActivity), M.unallocated);
+  M.adCheck.direct = sum(M.skus, s => s.ads.financialDirect);
+  M.adCheck.estimatedDirect = sum(M.skus, s => s.ads.estimatedDirect);
+  M.adCheck.shared = sum(M.skus, s => s.ads.shared);
+  M.adCheck.unallocated = M.unallocated.ads;
+  M.adCheck.difference = Math.round((M.totals.ads - M.adCheck.financial - M.adCheck.performanceEstimate)*100)/100;
+  if(M.adCheck.difference!==0)M.notes.push('Сверка рекламы: сумма финансового расчёта расходится с источниками. Проверьте отчёты.');
   M.cats = categoriesOf(M.skus);
   M.growth = computeGrowth(M);
   if (M.unallocated.ads || M.unallocated.subscription || M.unallocated.fees || M.unallocated.income) M.notes.push('Общие начисления без базы распределения включены в итог магазина, но не отнесены к SKU: ' + rub(M.unallocated.profit) + ' (влияние на прибыль).');
@@ -2905,10 +2917,29 @@ function productDetail(s) {
 /* =====================================================================
    11. ВКЛАДКА «РЕКЛАМА И ВОРОНКА»
    ===================================================================== */
+function adAllocationPanel(M) {
+  if(!M.have.adExpenses)return '';
+  const a=M.adCheck;
+  const rows=M.skus.filter(s=>s.ads.financialDirect||s.ads.estimatedDirect||s.ads.shared||s.ads.total);
+  return `<div class="panel"><div class="panel-head"><h2>Сверка расходов на рекламу по SKU</h2><p>Начисления — источник финансового расхода. Статистика продвижения за те же даты не добавляется повторно.</p></div>
+    <dl class="kv"><dt>Начислено за рекламу</dt><dd>${M.have.acc?rub(a.financial,2):'нет начислений'}</dd>
+    <dt>Оценка за периоды без начислений</dt><dd>${rub(a.performanceEstimate,2)}</dd>
+    <dt>ОЗК: сверено с API и отнесено к SKU</dt><dd>${rub(a.cpcVerified,2)}</dd>
+    <dt>ОЗЗ: сверено с API и отнесено к SKU</dt><dd>${rub(a.ozzVerified,2)}</dd>
+    <dt>Общий расход без базы распределения</dt><dd>${rub(a.unallocated,2)}</dd>
+    <dt>Контроль суммы (финансовый расчёт минус источники)</dt><dd class="${a.difference===0?'pos':'neg'}">${rub(a.difference,2)}</dd></dl>
+    ${table('adAllocation',[
+      {key:'sku',label:'Товар',sticky:1,val:s=>s.name,cell:s=>nameCell(s)},
+      {key:'direct',label:'Начисления с привязкой к SKU',num:1,val:s=>s.ads.financialDirect,fmt:v=>rub(v,2)},
+      {key:'estimated',label:'Оценка по продвижению',num:1,val:s=>s.ads.estimatedDirect,fmt:v=>rub(v,2)},
+      {key:'shared',label:'Доля общего расхода (оценка)',num:1,val:s=>s.ads.shared,fmt:v=>rub(v,2)},
+      {key:'total',label:'В расчёте прибыли',num:1,val:s=>s.ads.total,fmt:v=>rub(v,2)}],rows,{sort:{key:'total',dir:-1}})}
+    <p class="small muted">ОЗК и ОЗЗ выше уже входят в начисления и не суммируются с ними. Доля общего расхода распределяется по выручке и не является точным расходом конкретного товара. Нулевая разница подтверждает сохранение суммы, но не точность распределения.</p></div>`;
+}
 function renderAds() {
   const M = S.model, el = $('#tab-ads');
   if (!M.have.any) { el.innerHTML = emptyState(); return; }
-  if (!M.have.ads) { el.innerHTML = `<div class="panel"><h2>Реклама и воронка</h2><div style="margin-top:12px">${stub('Нет отчёта <b>«Аналитика продвижения»</b> за выбранный период. Загрузите его, чтобы увидеть воронку, ДРР по кампаниям и точки роста.')}</div></div>`; return; }
+  if (!M.have.ads) { el.innerHTML = `<div class="panel"><h2>Реклама и воронка</h2><div style="margin-top:12px">${stub('Нет отчёта <b>«Аналитика продвижения»</b> за выбранный период. Загрузите его, чтобы увидеть воронку, ДРР по кампаниям и точки роста.')}</div></div>${adAllocationPanel(M)}`; return; }
   const C = M.adsCat, G = M.growth, T = M.totals;
   const attributed = M.campaigns.filter(c => !orderPay(c.tool) && !orderPay(c.name));
   const attrSpend = sum(attributed, c => c.spend), attrSales = sum(attributed, c => c.sales);
@@ -2935,6 +2966,7 @@ function renderAds() {
           <dt>Цена клика (без ОЗЗ)</dt><dd>${rub(sum(attributed, c => c.clicks) ? attrSpend / sum(attributed, c => c.clicks) : null, 2)}</dd></dl>
         <p class="small muted" style="margin-top:10px">Финансовый расход без SKU распределён по выручке (если выручки нет — учтён только в итоге магазина). Расход в отчёте продвижения может отличаться от начислений.</p></div>
     </div>
+    ${adAllocationPanel(M)}
     ${M.adsSpendOnly ? '' : `<div class="panel"><div class="panel-head"><h2>Точки роста</h2><p>Товары, которые заметно отстают от медианы каталога. Потенциал = недополученные продажи при медианной конверсии × прибыль на единицу. Это ориентир для приоритизации, а не гарантированная сумма.</p></div>
       ${!G.enough ? stub('Для сравнения с медианой нужно минимум 3 товара с рекламными показами за период.') : ''}
       ${G.med.margin == null && G.enough ? stub('Прибыль на единицу не посчитана ни по одному товару, поэтому оценить потенциал нельзя. Заполните себестоимость и удержания.') : ''}

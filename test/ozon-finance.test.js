@@ -581,3 +581,39 @@ test('сверка категорий удержаний только при р�
   ctx.v=v;
   assert.equal(vm.runInContext('calculatePriceScenario(v).error',ctx),undefined);
 });
+
+test('сверка рекламы: прямые начисления, условная доля и оценка Performance разделены', () => {
+  const a=acc([item(1,{soldQty:1,soldAmt:100},{ads:10}),item(2,{soldQty:1,soldAmt:300},{ads:20})], {adsOther:40,adsByCamp:{100:5},adsSub:15,cpcAllocated:5,ozzAllocated:10});
+  const ad=ds('ads',{campaigns:[{camp:'100',sku:1,spend:999}]});
+  const next=ds('ads',{campaigns:[{camp:'101',sku:2,spend:8},{camp:'102',sku:0,spend:4}]},{from:'2026-02-01',to:'2026-02-28'});
+  const {M}=model([a,ad,next],{1:1,2:1});
+  assert.equal(M.adCheck.financial,75);
+  assert.equal(M.adCheck.performanceEstimate,12);
+  assert.equal(M.adCheck.direct,35);
+  assert.equal(M.adCheck.estimatedDirect,8);
+  assert.equal(M.adCheck.shared,44);
+  assert.equal(M.adCheck.difference,0);
+  assert.equal(M.adCheck.cpcVerified,5);
+  assert.equal(M.adCheck.ozzVerified,10);
+  assert.equal(M.byId[1].ads.financialDirect,15);
+  assert.equal(M.byId[2].ads.estimatedDirect,8);
+  assert.equal(M.totals.ads,87);
+});
+test('неполный период кампании не подтверждает SKU для всего финансового периода',()=>{
+  const a=acc([item(1,{soldQty:1,soldAmt:100}),item(2,{soldQty:1,soldAmt:100})],{adsByCamp:{100:40}});
+  const ad=ds('ads',{campaigns:[{camp:'100',sku:1,spend:20}]},{...period,to:'2026-01-15'});
+  const {M}=model([a,ad],{1:1,2:1});
+  assert.equal(M.adCheck.direct,0);
+  assert.equal(M.adCheck.shared,40);
+  assert.equal(M.adCheck.difference,0);
+  assert.equal(M.byId[1].ads.total,20);
+  const t=windowCalc({accruals:a},ad,{costs:{1:1,2:1}});
+  assert.equal(t.rows.find(x=>x.sku===2).ads,20);
+});
+test('нулевые продажи: сверка учитывает общую рекламу без базы распределения',()=>{
+  const {M}=model([acc([item(1,{}, {ads:7})],{adsOther:11,adsSub:10})]);
+  assert.equal(M.adCheck.financial,18);
+  assert.equal(M.adCheck.direct,7);
+  assert.equal(M.adCheck.unallocated,11);
+  assert.equal(M.adCheck.difference,0);
+});
