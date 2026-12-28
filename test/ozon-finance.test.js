@@ -255,7 +255,8 @@ test('сравнение API: выбор периода без подмешив�
  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
  ctx.input=[{key:'a',finance:{period},funnel:{period},ads:{period}},{key:'b',finance:{period},funnel:{period},ads:null}];
  const sets=vm.runInContext("compareApiSets(input,['a','b'])",ctx);
- assert.equal(Object.keys(sets[0]).length,3);assert.equal(Object.keys(sets[1]).length,0);
+ assert.deepEqual(Object.keys(sets[0]).sort(), ['ads','allowMissingFunnel','finance','funnel']);
+ assert.equal(sets[0].allowMissingFunnel,true);assert.equal(Object.keys(sets[1]).length,0);
 });
 
 test('сравнение API: смешанная операция не превращает логистику в рекламу',()=>{
@@ -419,4 +420,79 @@ test('Excel: аналитика Premium и подписка Premium не отн�
   assert.equal(a.data.adsSub,120);
   assert.equal(a.data.adsByCamp.p,30);
   assert.equal(a.data.unassigned.other,0);
+});
+
+
+// Данные сверки 16–20 декабря: агрегаты SKU из XLSX и диагностики by-day.
+// Синтетические операции на основе сверенных итогов; не копия исходных отправлений.
+test('by-day декабрь: полная реализация, количество и выплата без задвоения bonus', async () => {
+  const { accrualToOps } = await import('../lib/connectors/ozon.js');
+  const rows = [
+    [3019824560, 3938.08, 1372.22, 15, 0],
+    [3019926073, 4789.21, 1735.70, 19, 0],
+    [3138641094, 12932.33, 3445.58, 45, 1],
+    [4281515333, 0, 0, 5, 5],
+    [4281617805, 0, 0, 4, 4],
+    [4281672883, 101.72, 14.01, 1, 0]
+  ];
+  const p = { from: '2026-12-16', to: '2026-12-20' };
+  const record = (sku, gross, bonus, quantity) => ({
+    date: p.from, accrued_category: 'POSTING', total_amount: { amount: gross },
+    posting: { products: [{ sku, quantity, commission: { sale_amount: { amount: gross }, bonus: { amount: bonus } } }] }
+  });
+  const ops = rows.flatMap(([sku, gross, bonus, sold, returned]) =>
+    [record(sku, gross + returned * 100, bonus, sold),
+      ...(returned ? [record(sku, -returned * 100, 0, returned)] : [])].flatMap(a => accrualToOps(a)));
+  const actual = comparisonFinance(ops, p);
+  assert.equal(Number(actual.net.toFixed(2)), 21761.34);
+  assert.equal(actual.sold, 89);
+  assert.equal(actual.returned, 10);
+  assert.equal(actual.total, 21761.34);
+  assert.equal(Number(ops.reduce((s,o)=>s+o.service_recalculation,0).toFixed(2)), 6567.51);
+  for (const [sku, gross, , sold, returned] of rows) {
+    assert.equal(Number(actual.items[sku].net.toFixed(2)), gross);
+    assert.equal(actual.items[sku].sold, sold);
+    assert.equal(actual.items[sku].returned, returned);
+    assert.equal(Number(actual.items[sku].total.toFixed(2)), gross);
+  }
+  assert.equal(ops.some(o => /Баллы за скидки/.test(o.operation_type_name)), false);
+});
+
+test('by-day новая схема: знак валовой выручки, услуги без продаж, разные SKU, остаток и контейнер', async () => {
+  const { accrualToOps } = await import('../lib/connectors/ozon.js');
+  const types = { 1: 'Логистика', 2: 'Хранение' };
+  const p = { from: '2026-12-01', to: '2026-12-31' };
+  const ops = accrualToOps({ date: p.from, accrued_category: 'POSTING', total_amount: 100,
+    posting: { products: [
+      { sku: 1, quantity: 2, commission: { sale_amount: 250, bonus: 300, sale_commission: -25 } },
+      { sku: 2, quantity: 1, commission: { seller_price: -100, bonus: -150, sale_commission: 10 } },
+      { sku: 3, quantity: 1, delivery: { services: [{ type_id: 1, accrued: -10 }] } }
+    ] }, container_fees: { fees: [{ type_id: 2, accrued: -5 }] } }, types);
+  const ds = accrualsDataset(ops, p).data;
+  assert.equal(ds.items[1].sold.soldQty, 2);
+  assert.equal(ds.items[1].sold.soldAmt, 250);
+  assert.equal(ds.items[2].sold.retQty, 1);
+  assert.equal(ds.items[2].sold.retAmt, 100);
+  assert.equal(ds.items[3].sold.soldQty, 0);
+  assert.equal(ds.items[3].sold.retQty, 0);
+  assert.equal(ds.items[3].fees.logistics, 10);
+  assert.equal(ds.unassigned.storage, 5);
+  assert.equal(ds.unassigned.other, 20);
+  assert.equal(ops.reduce((s,o)=>s+o.amount,0), 100);
+});
+
+test('by-day ноябрь сохраняет раздельный учёт баллов, декабрь сохраняет выплату', async () => {
+  const { accrualToOps } = await import('../lib/connectors/ozon.js');
+  const a = { accrued_category: 'POSTING', total_amount: 240,
+    posting: { products: [{ sku: 1, quantity: 1, commission: { sale_amount: 400, bonus: 140, sale_commission: -100 },
+      delivery: { services: [{ type_id: 1, accrued: -60 }] } }] } };
+  for (const date of ['2026-11-30', '2026-12-01', '2027-01-01']) {
+    const ops = accrualToOps({ ...a, date }, { 1: 'Логистика' });
+    const it = accrualsDataset(ops, { from: date, to: date }).data.items[1];
+    assert.equal(it.sold.soldAmt, date < '2026-12-01' ? 260 : 400);
+    assert.equal(it.sold.soldLoyal, date < '2026-12-01' ? 140 : 0);
+    assert.equal(it.fees.commission, 100);
+    assert.equal(it.fees.logistics, 60);
+    assert.equal(ops.reduce((s,o)=>s+o.amount,0), 240);
+  }
 });
