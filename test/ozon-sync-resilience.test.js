@@ -20,13 +20,17 @@ async function run(analyticsMode,stockMode='fallback',financialMode='ok'){
   globalThis.fetch=async (url,opts)=>{
     const path=new URL(url).pathname,b=JSON.parse(opts.body);calls.push({path,b});
     switch(path){
-      case '/v2/analytics/stock_on_warehouses': return deny();
+      case '/v2/analytics/stock_on_warehouses': return stockMode==='warehouse'?ok({result:{rows:[{sku:1,item_code:'test',free_to_sell_amount:8,reserved_amount:2,promised_amount:4}]}}):deny();
       case '/v4/product/info/stocks':return stockMode==='denied'?deny():ok({items:[{offer_id:'test',stocks:[{sku:1,present:10,reserved:2}]}]});
       case '/v1/analytics/data': {
-        if(analyticsMode==='denied'||b.metrics.length>2)return deny();
-        return ok({result:{data:[{dimensions:[{id:1,name:'Test'},{id:yesterday}],metrics:[100,1]}]}});
+        if(analyticsMode==='denied')return deny();
+        if(analyticsMode==='paid'&&b.metrics.length>2)return Response.json({message:'subscription required'},{status:402});
+        if(analyticsMode!=='extended'&&b.metrics.length>2)return deny();
+        return ok({result:{data:[{dimensions:[{id:1,name:'Test'},{id:yesterday}],metrics:b.metrics.length>2?[100,1,12,1]:[100,1]}]}});
       }
-      case '/v3/finance/transaction/list':return financialMode==='denied'?deny():ok({result:{operations:yesterday>=b.filter.date.from.slice(0,10)&&yesterday<=b.filter.date.to.slice(0,10)?[op]:[],page_count:1}});
+      case '/v3/finance/transaction/list':return ['denied','fallback','malformed'].includes(financialMode)?deny():ok({result:{operations:yesterday>=b.filter.date.from.slice(0,10)&&yesterday<=b.filter.date.to.slice(0,10)?[op]:[],page_count:1}});
+      case '/v1/finance/accrual/types':return ok({accrual_types:[]});
+      case '/v1/finance/accrual/by-day':return financialMode==='denied'?deny():financialMode==='malformed'?ok({unexpected:true}):ok({accruals:[]});
       case '/v1/finance/products/buyout':return ok({products:[]});
       case '/v3/finance/transaction/totals':return ok({result:{accruals_for_sale:100,sale_commission:-20}});
       default:throw Error('Unexpected request: '+path);
@@ -49,6 +53,7 @@ test('403 in both analytics queries: finance and fallback stocks still refresh; 
   assert.equal(stock.data.hasVelocity,false);
   assert.equal(monitor.sources[0].state,'partial');assert.equal(monitor.orders,null);
   assert.equal(monitor.current.income,100);assert.equal(monitor.stockAvailable,1);assert.equal(monitor.low,null);
+  assert.deepEqual(monitor.capabilities,{finance:'available',orders:'unavailable',funnel:'unavailable',stock:'limited',advertising:'unknown'});
 });
 
 test('403 extended analytics only: retry base metrics, restore orders and velocity',async()=>{
@@ -69,4 +74,26 @@ test('both stock endpoints denied: preserve historical stock with original date;
 test('finance denied: do not expose stale finance as fresh even if other data refresh',async()=>{
   const {raw,monitor}=await run('basic','fallback','denied');
   assert.match(raw.reportsError,/403/);assert.equal(monitor.current,null);assert.equal(monitor.orders,1);
+});
+
+test('402 paid metric: basic analytics and warehouse stock are still available',async()=>{
+  const {raw,monitor,calls}=await run('paid','warehouse');
+  assert.deepEqual(raw.access,{analytics:'basic',stock:'warehouse',finance:'available'});
+  assert.equal(monitor.capabilities.orders,'available');
+  assert.equal(monitor.capabilities.funnel,'limited');
+  assert.equal(monitor.capabilities.stock,'available');
+  assert.equal(monitor.orders,1);
+  assert.equal(calls.filter(c=>c.path==='/v1/analytics/data').length,2);
+});
+test('403 old finance method: daily accruals succeed without blocking analytics',async()=>{
+  const {raw,monitor,calls}=await run('extended','warehouse','fallback');
+  assert.ok(calls.some(c=>c.path==='/v1/finance/accrual/by-day'));
+  assert.deepEqual(raw.access,{analytics:'extended',stock:'warehouse',finance:'available'});
+  assert.equal(monitor.current.income,0);assert.equal(monitor.capabilities.finance,'available');
+  assert.equal(monitor.capabilities.funnel,'available');
+});
+test('malformed daily accrual response is not a successful zero-income report',async()=>{
+  const {raw,monitor}=await run('basic','fallback','malformed');
+  assert.match(raw.reportsError,/некорректный ответ/);
+  assert.equal(monitor.capabilities.finance,'unavailable');assert.equal(monitor.current,null);
 });
