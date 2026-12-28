@@ -496,3 +496,88 @@ test('by-day ноябрь сохраняет раздельный учёт ба�
     assert.equal(ops.reduce((s,o)=>s+o.amount,0), 240);
   }
 });
+
+test('by-day: пересчёт услуг выделяется из подтверждённого остатка без изменения выплаты или прибыли', async () => {
+  const { accrualToOps } = await import('../lib/connectors/ozon.js');
+  const p={from:'2026-12-14',to:'2026-12-20'};
+  const raw={date:p.from,accrued_category:'POSTING',total_amount:350,posting:{products:[{
+    sku:1,quantity:1,commission:{sale_amount:500,bonus:150,sale_commission:-50},delivery:{services:[{type_id:1,accrued:-250}]}
+  }]}};
+  const types={1:'Логистика',2:'Пересчёт стоимости услуг'};
+  const ops=accrualToOps(raw,types);
+  const a=accrualsDataset(ops,p);
+  assert.equal(a.data.items[1].fees.logistics,250);
+  assert.equal(a.data.items[1].fees.other,-150);
+  assert.equal(a.data.items[1].fees.commission,50);
+  assert.equal(comparisonFinance(ops,p).items[1].total,350);
+  assert.equal(model([a],{1:80}).F.profit,240);
+  assert.equal(windowCalc({accruals:a},null,{costs:{1:80},tax:6}).profit,240);
+  // API может включать пересчёт в services: он не добавляется второй раз.
+  raw.posting.products[0].delivery.services.push({type_id:2,accrued:150});
+  const explicit=accrualsDataset(accrualToOps(raw,types),p);
+  assert.deepEqual(explicit.data.items[1].fees,a.data.items[1].fees);
+  // Несовпадающий остаток остаётся неопознанным, даже если bonus присутствует.
+  raw.posting.products[0].delivery.services.pop();
+  raw.total_amount=240;
+  const uncertain=accrualsDataset(accrualToOps(raw,types),p);
+  assert.equal(uncertain.data.items[1].fees.logistics,250);
+  assert.equal(uncertain.data.items[1].fees.other,-40);
+  assert.equal(comparisonFinance(accrualToOps(raw,types),p).items[1].total,240);
+  // сторно пересчёта при возврате
+  raw.total_amount=-350;raw.posting.products[0].commission={sale_amount:-500,bonus:-150,sale_commission:50};
+  raw.posting.products[0].delivery.services=[{type_id:1,accrued:250}];
+  const reversal=accrualsDataset(accrualToOps(raw,types),p);
+  assert.equal(reversal.data.items[1].fees.other,150);
+  assert.equal(reversal.data.items[1].sold.retQty,1);
+});
+
+test('by-day: пересчёт нескольких SKU только при точной разбивке; прибыль по SKU сохранена', async()=>{
+  const {accrualToOps}=await import('../lib/connectors/ozon.js');
+  const p={from:'2026-12-14',to:'2026-12-20'};
+  const a={date:p.from,accrued_category:'POSTING',total_amount:450,posting:{products:[
+    {sku:1,quantity:1,commission:{sale_amount:300,bonus:50,sale_commission:-20},delivery:{services:[{type_id:1,accrued:-100}]}},
+    {sku:2,quantity:1,commission:{sale_amount:250,bonus:30,sale_commission:-10},delivery:{services:[{type_id:1,accrued:-50}]}}
+  ]}};
+  const types={1:'Логистика'};
+  const b=accrualsDataset(accrualToOps(a,types),p).data;
+  assert.equal(b.items[1].fees.other,-50);
+  assert.equal(b.items[2].fees.other,-30);
+  assert.equal(b.items[1].fees.logistics,100);
+  assert.equal(b.items[2].fees.logistics,50);
+  assert.equal(comparisonFinance(accrualToOps(a,types),p).total,450);
+  a.total_amount=451;
+  const c=accrualsDataset(accrualToOps(a,types),p).data;
+  assert.equal(c.items[1].fees.other,0);
+  assert.equal(c.unassigned.other,-81);
+});
+
+test('сверка категорий удержаний только при равенстве суммы конкретного SKU',()=>{
+  const ctx=vm.createContext({localStorage:{getItem:()=>null},console});
+  scripts.slice(0,3).forEach(src=>vm.runInContext(src,ctx));
+  const sold={soldQty:2,soldAmt:500};
+  const create=(fees,fees2)=>({...acc([item(1,sold,fees),item(2,sold,fees2)],
+    {byType:{'POSTING':700},adsSub:0,adsOther:0,unassigned:{},buyouts:[],income:{buyout:0,compensation:0}}),source:'api',id:'api-fees'});
+  const api=create({commission:30,logistics:40,ads:10},{logistics:25,ads:10});
+  const excel=create({commission:30,logistics:100,other:-60,ads:10},{logistics:24,ads:10});
+  ctx.input={api,excel};
+  const r=vm.runInContext('monthAudit(input.api,input.excel)',ctx);
+  assert.equal(r.verified,true);
+  assert.equal(r.feesVerified,false);
+  assert.equal(r.ds.data.items[1].fees.logistics,100);
+  assert.equal(r.ds.data.items[1].fees.other,-60);
+  assert.equal(r.ds.data.items[2].fees.logistics,25);
+  assert.equal(r.ds.data.items[1].fees.ads,10);
+  assert.equal(model([r.ds],{1:80,2:80}).F.profit,model([api],{1:80,2:80}).F.profit);
+  assert.equal(api.data.items[1].fees.logistics,40);
+  assert.equal(r.feeRows.find(x=>x.sku==='2').equal,false);
+  ctx.input.excel.data.items[2].fees.logistics=25;
+  assert.equal(vm.runInContext('monthAudit(input.api,input.excel).feesVerified',ctx),true);
+  vm.runInContext('monthAudits[compareAuditKey(input.api.period)]=input.excel;S.datasets=[input.api];S.costs={1:{v:80},2:{v:80}};S.settings.rates.tax=6;',ctx);
+  const panel=vm.runInContext('monthlyAuditPanel(buildModel("2026-01"))',ctx);
+  assert.match(panel,/Удержания API → Excel по SKU/);
+  vm.runInContext(html.slice(html.indexOf('function calculatePriceScenario('),html.indexOf('function scenarioLimitLabel(')),ctx);
+  const v=vm.runInContext('priceScenarioSeed(buildModel("2026-01").byId[1],6)',ctx);
+  assert.equal(v.other,-30);
+  ctx.v=v;
+  assert.equal(vm.runInContext('calculatePriceScenario(v).error',ctx),undefined);
+});
