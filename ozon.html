@@ -966,6 +966,67 @@ const centsEqual=(a,b)=>typeof a==='number'&&typeof b==='number'&&isFinite(a)&&i
 // Monthly accrual audit: Excel remains separate from automatic API data.
 let monthAudits=LS.get('monthAudits',{});
 if(!monthAudits||typeof monthAudits!=='object'||Array.isArray(monthAudits))monthAudits={};
+// Diagnostics never feed the profit calculation. API operation names can
+// bundle several Excel charge types; exact labels only, no invented mapping.
+function auditTypeRows(a,e){
+  if(!a||!e||![...Object.values(a),...Object.values(e)].every(Number.isFinite))return [];
+  const group=o=>{
+    const m=new Map();
+    for(const [key,v] of Object.entries(o)){
+      const k=norm(key.split('→').at(-1));
+      m.set(k,(m.get(k)||0)+v);
+    }
+    return m;
+  };
+  const x=group(a),y=group(e);
+  return Array.from(new Set([...x.keys(),...y.keys()]),name=>({name,api:x.get(name)??null,excel:y.get(name)??null}))
+    .sort((a,b)=>Math.abs((b.api??0)-(b.excel??0))-Math.abs((a.api??0)-(a.excel??0)));
+}
+function auditRow(name,api,excel){return {name,api:Number.isFinite(api)?api:null,excel:Number.isFinite(excel)?excel:null};}
+function financeDiagnostics(a,e,monthly=false){
+  if(!a||!e)return null;
+  const total=o=>o&&Object.values(o).every(Number.isFinite)?sum(Object.values(o)):null;
+  const types=auditTypeRows(a.byType,e.byType);
+  const totals=[auditRow('Итог начислений'+(monthly?' (сумма строк по типам)':''),monthly?total(a.byType):a.total,monthly?total(e.byType):e.total)];
+  const skuRows=[];
+  const keys=['commission','acquiring','logistics','storage','penalties','other'];
+  const labels=['Комиссия','Эквайринг','Логистика','Хранение','Штрафы','Прочие удержания'];
+  const items=o=>Object.values(o.items||{});
+  const fees=(o,k)=>o.items&&o.unassigned?sum(items(o),it=>it.fees?.[k]??0)+(o.unassigned[k]??0):null;
+  const ads=o=>o.items&&o.unassigned?fees(o,'ads')+(o.adsOther??0)+(total(o.adsByCamp)??0):null;
+  if(monthly){
+    totals.push(auditRow('Реклама (расход)',ads(a),ads(e)),auditRow('Подписки (расход)',a.adsSub,e.adsSub));
+    keys.forEach((k,i)=>totals.push(auditRow(labels[i]+' (расход)',fees(a,k),fees(e,k))));
+    for(const sku of new Set([...Object.keys(a.items||{}),...Object.keys(e.items||{})])){
+      const x=a.items?.[sku],y=e.items?.[sku];
+      for(const [k,label] of [['soldAmt','Сумма реализации'],['retAmt','Возврат реализации'],['soldLoyal','Баллы за скидки'],['retLoyal','Возврат баллов']]){
+        const r=auditRow(sku+' · '+label,x?.sold?.[k],y?.sold?.[k]);
+        if(!centsEqual(r.api,r.excel))skuRows.push(r);
+      }
+      for(const [i,k] of keys.entries()){
+        const r=auditRow(sku+' · '+labels[i],x?x.fees?.[k]??0:null,y?y.fees?.[k]??0:null);
+        if(!centsEqual(r.api,r.excel))skuRows.push(r);
+      }
+    }
+  }else{
+    totals.push(auditRow('Реклама, всего (расход)',a.spend,[e.cpc,e.cpo,e.otherAds].every(Number.isFinite)?e.cpc+e.cpo+e.otherAds:null));
+    for(const [k,n] of [['cpc','Оплата за клик'],['cpo','Оплата за заказ'],['otherAds','Прочее продвижение']])totals.push(auditRow(n+' (расход)',a[k],e[k]));
+    for(const sku of new Set([...Object.keys(a.items||{}),...Object.keys(e.items||{})])){
+      skuRows.push(auditRow(sku+' · итог начислений',a.items?.[sku]?.total,e.items?.[sku]?.total));
+    }
+  }
+  return {totals,types,skuRows};
+}
+function auditDiagnosticsPanel(d){
+  if(!d)return '';
+  const table=rows=>'<div class="tbl"><table><thead><tr><th>Показатель</th><th>API</th><th>Excel</th><th>API − Excel</th></tr></thead><tbody>'+rows.map(r=>{
+    const valid=Number.isFinite(r.api)&&Number.isFinite(r.excel);
+    const delta=valid?Math.round((r.api-r.excel)*100)/100:null;
+    const cell=v=>Number.isFinite(v)?rub(v,2):'—';
+    return '<tr><td>'+esc(r.name)+'</td><td class="num">'+cell(r.api)+'</td><td class="num">'+cell(r.excel)+'</td><td class="num '+(valid&&!centsEqual(r.api,r.excel)?'warn':'')+'">'+cell(delta)+'</td></tr>';
+  }).join('')+'</tbody></table></div>';
+  return '<details><summary>Подробная диагностика API и Excel</summary><p class="small muted">Суммы начислений со знаком; расходы в сводке положительные. Это не прибыль. Прочерк — нет сопоставимой строки. Операция API может включать несколько типов начислений Excel; совпадение названия не гарантирует одинаковый состав. В месячном API реализация может включать отдельные выкупы маркетплейсом, в Excel — нет. Диагностика не меняет расчёт.</p>'+table(d.totals)+(d.types.length?'<h3>Названия операций / начислений</h3>'+table(d.types):'')+(d.skuRows.length?'<h3>Сопоставление по SKU до распределения общих расходов</h3>'+table(d.skuRows):'')+'</details>';
+}
 function monthAudit(api,excel){
   const a=api.data, e=excel?.data;
   const fail=reason=>({ds:api,reason});
@@ -1028,9 +1089,8 @@ async function loadMonthAudit(file){
     const api=S.datasets.find(d=>d.source==='api'&&d.type==='accruals'&&sameComparePeriod(d.period,ds.period));
     if(!api)throw new UserError('Нет начислений API за точно такой же период. Обновите отчёты или выберите совпадающие даты.');
     const check=monthAudit(api,ds);
-    if(!check.verified)throw new UserError(check.reason);
     monthAudits[compareAuditKey(ds.period)]=ds;LS.set('monthAudits',monthAudits);
-    recomputeAll();toast(check.feesVerified?'Доход и удержания сверены с Excel. Реклама и выкупы API сохранены.':'Доход сверён. Для части удержаний сохранены данные API — смотрите расхождения.','ok');
+    recomputeAll();if(!check.verified){toast('Excel сохранён для диагностики; данные API не заменены. '+check.reason,'err');return;}toast(check.feesVerified?'Доход и удержания сверены с Excel. Реклама и выкупы API сохранены.':'Доход сверён. Для части удержаний сохранены данные API — смотрите расхождения.','ok');
   }catch(e){toast(e.message,'err');}
 }
 function compareFinanceCheck(api,excel){
@@ -1416,7 +1476,7 @@ function buildModel(pk, costRecords = null) {
     const candidate=monthAudits[compareAuditKey(d.period)];
     if(!candidate){M.monthAudits.push({period:d.period,reason:'Нет Excel за тот же период; данные API предварительные.'});return d;}
     const result=monthAudit(d,candidate);
-    M.monthAudits.push({period:d.period,reason:result.reason,verified:result.verified,rows:result.rows,feeRows:result.feeRows,feesVerified:result.feesVerified,fileName:candidate.fileName});
+    M.monthAudits.push({period:d.period,reason:result.reason,verified:result.verified,rows:result.rows,feeRows:result.feeRows,feesVerified:result.feesVerified,fileName:candidate.fileName,diagnostics:financeDiagnostics(d.data,candidate.data,true)});
     if(!result.verified){M.notes.push('Сверка начислений: '+result.reason);return d;}
     M.notes.push('Доход и количество сверены с Excel за '+isoToRu(d.period.from)+'–'+isoToRu(d.period.to)+'. Удержания уточнены только при равенстве итогов по SKU; реклама и выкупы из API сохранены.');
     return result.ds;
@@ -2205,6 +2265,7 @@ function monthlyAuditPanel(M){
     return `<div style="margin-top:10px"><b>${esc(label)}</b> — ${a.verified?(a.feesVerified?'<span class="pos">Доход и удержания сверены</span>':'<span class="warn">Доход сверён, есть расхождения удержаний</span>'):'<span class="warn">'+esc(a.reason||'Не сверено')+'</span>'}
       ${a.verified?`<p class="small muted">${esc(a.fileName||'Excel')} · до/после сверки: доход по SKU (без общих компенсаций) ${rub(sum(r,x=>x.rawIncome),2)} → ${rub(sum(r,x=>x.income),2)}, реализовано ${sum(r,x=>x.rawQty)} → ${sum(r,x=>x.qty)} шт.; изменение учёта корректировок ${rub(sum(r,x=>x.adjustment),2)}. Выкупы по SKU сохранены: ${rub(sum(r,x=>x.buyout),2)}.</p><details><summary>Доход и количество по SKU</summary><div class="tbl"><table><thead><tr><th>SKU</th><th>Доход API</th><th>Доход после сверки</th><th>Шт. API</th><th>Шт. после сверки</th></tr></thead><tbody>${r.map(x=>`<tr><td>${esc(x.sku)}</td><td class="num">${rub(x.rawIncome,2)}</td><td class="num">${rub(x.income,2)}</td><td class="num">${num(x.rawQty)}</td><td class="num">${num(x.qty)}</td></tr>`).join('')}</tbody></table></div></details>`:''}
       ${a.verified&&a.feeRows?.length?`<details><summary>Удержания API → Excel по SKU (без рекламы и подписки)</summary><div class="tbl"><table><thead><tr><th>SKU</th><th>Комиссия</th><th>Эквайринг</th><th>Логистика</th><th>Хранение</th><th>Штрафы</th><th>Прочее / пересчёт услуг</th><th>Результат</th></tr></thead><tbody>${a.feeRows.map(x=>`<tr><td>${esc(x.sku)}</td>${['commission','acquiring','logistics','storage','penalties','other'].map(k=>`<td class="num">${rub(x.api[k],2)} → ${rub(x.excel[k],2)}</td>`).join('')}<td>${x.equal?'Уточнено':'Расхождение — API сохранён'}</td></tr>`).join('')}</tbody></table></div><p class="small muted">Положительные суммы — расходы, отрицательные — возвраты и корректировки. Если итог по SKU не совпадает, его категории не заменяются.</p></details>`:''}
+      ${auditDiagnosticsPanel(a.diagnostics)}
       ${monthAudits[key]?'<button class="btn small" data-month-audit-clear="'+esc(key)+'">Отменить сверку</button>':''}</div>`;
   }).join('');
   return `<div class="panel"><div class="panel-head"><h2>Сверка начислений API и Excel</h2><p>При точном совпадении периода, сумм начислений, рекламы, подписки и цены продавца по SKU используем доход и количество из Excel. Категории удержаний уточняются по Excel только при совпадении суммарных нерекламных удержаний по каждому SKU. Реклама, подписка и выкупы остаются из API; общие расходы распределяются пропорционально уточнённой выручке. Резерв на налог — управленческая оценка, не налоговая декларация. При обновлении периода сверка не переносится автоматически.</p></div><button class="btn" id="monthAuditChoose">Загрузить Excel для сверки</button><input type="file" id="monthAuditInput" accept=".xlsx,.xls" hidden>${rows}<p class="small muted">Сверка хранится только в этом браузере, не изменяет API, закрывающие документы или данные сервера.</p></div>`;
@@ -3186,7 +3247,7 @@ function renderCompare() {
     const w=available.find(x=>x.key===key);if(!w)return '';
     const entry=compareAudits[compareAuditKey(w.finance.period)], a=apiSets[i].finance.data;
     const status=!entry?'Не загружен — используется предварительная оценка API.':a.source==='verifiedExcel'?'Сверка пройдена: итог, реклама и начисления по SKU совпадают. Доход и количество реализованных/возвращённых товаров — из Excel.':'Не применён: '+a.auditError;
-    return `<div><p><strong>${i?'После':'До'}: ${periodText(w)}</strong></p><label class="btn">Загрузить начисления Excel<input type="file" data-compare-audit-input="${i}" accept=".xlsx,.csv" hidden></label> ${entry?`<button class="btn" data-compare-audit-clear="${i}">Удалить</button><p class="small muted">${esc(entry.fileName)}</p>`:''}<p class="small ${a.auditError?'warn':'muted'}">${esc(status)}</p></div>`;
+    return `<div><p><strong>${i?'После':'До'}: ${periodText(w)}</strong></p><label class="btn">Загрузить начисления Excel<input type="file" data-compare-audit-input="${i}" accept=".xlsx,.csv" hidden></label> ${entry?`<button class="btn" data-compare-audit-clear="${i}">Удалить</button><p class="small muted">${esc(entry.fileName)}</p>`:''}<p class="small ${a.auditError?'warn':'muted'}">${esc(status)}</p>${entry?auditDiagnosticsPanel(financeDiagnostics(w.finance,entry.data)):''}</div>`;
   }).join('');
   let html=`<div class="panel"><div class="panel-head"><h2>Сравнение рекламных стратегий</h2><p>Сравнивайте равные периоды до и после смены рекламы. Себестоимость и налоговый резерв — из настроек. Результат не является причинной оценкой рекламы.</p></div>
     <div class="row"><button class="btn ${compareMode==='api'?'primary':''}" data-compare-mode="api">Автоматически из Ozon</button> <button class="btn ${compareMode==='manual'?'primary':''}" data-compare-mode="manual">Отчёты Excel</button> <button class="btn" type="button" data-compare-print>Печать / PDF</button></div></div>`;
