@@ -113,6 +113,15 @@ test('запрос с чужого сайта отклоняется, со св�
   assert.deepEqual(JSON.parse(backup.body), JSON.parse(fs.readFileSync(path.join(DIR,'data','db.json'),'utf8')));
 });
 
+test('повреждённая cookie и чужой origin при входе/выходе не проходят', async () => {
+  assert.equal((await req(base+'/api/status',{headers:{cookie:'bos_session=%E0%A4%A'}})).status,401);
+  const headers={Origin:'https://evil.example','Content-Type':'application/x-www-form-urlencoded'};
+  assert.equal((await req(base+'/login',{method:'POST',headers,body:new URLSearchParams({password:PASSWORD}).toString()})).status,403);
+  const cookie=cookieOf(await login(PASSWORD));
+  assert.equal((await req(base+'/logout',{method:'POST',headers:{...headers,cookie}})).status,403);
+  assert.equal((await req(base+'/api/status',{headers:{cookie}})).status,200);
+});
+
 test('выход очищает cookie', async () => {
   const cookie = cookieOf(await login(PASSWORD));
   const out = await req(base + '/logout', { method: 'POST', headers: { cookie } });
