@@ -13,7 +13,7 @@ import { syncAll, isSyncing, enabledKeys, sourceStatus, startScheduler, crmSourc
 import { ingest, recognize, filePath } from './lib/docs.js';
 import { aiEnabled, chat } from './lib/ai.js';
 import { snapshotForAI } from './lib/snapshot.js';
-import { startTelegram, maybeSendDigests } from './lib/telegram.js';
+import { startTelegram, maybeSendDigests, digestStatus } from './lib/telegram.js';
 import { applyPlan } from './lib/planSync.js';
 import { runDecisions, maybeDailyRun, refreshStatuses, act, isRunning } from './lib/decisions.js';
 import { authEnabled, publicAccess, checkStartup, isAuthed, checkPassword, tooManyFails, clientIp, makeSession, sessionCookie, clearCookie, sameOrigin, loginPage } from './lib/auth.js';
@@ -77,12 +77,12 @@ function ozonReports() {
   };
   const seller = part('ozon'), perf = part('ozonPerf');
   const ozz = perf.on ? db.raw.ozonPerf?.ozz : null;
-  const samePeriod = (a,b) => a?.from === b?.from && a?.to === b?.to;
+  const samePeriod = (a,b) => !!a?.from && !!a?.to && a.from === b?.from && a.to === b?.to;
   const alloc = (ds, ads) => ds?.type === 'accruals' ? allocateVerifiedAccruals(ds, periodOzz(ozz, ds.period), ads) : ds;
   // Окна вкладки «План»: начисления продавца + реклама Performance (если есть), иначе реклама из начислений
   const perfWin = on.includes('ozonPerf') ? db.raw.ozonPerf?.windows || [] : [];
   const windows = seller.on ? (db.raw.ozon?.windows || []).map(w => {
-    const pa = perfWin.find(x => x.key === w.key);
+    const pa = !perf.error && perfWin.find(x => x.key === w.key && (samePeriod(x,w) || samePeriod(x.ads?.period,w)));
     return { key: w.key, label: w.label, from: w.from, to: w.to, datasets: [alloc(w.accruals, pa?.ads), pa ? pa.ads : w.ads].filter(Boolean) };
   }) : [];
   const campaigns = on.includes('ozonPerf') ? (db.raw.ozonPerf?.campaigns || []).map(c => ({ id: c.id, name: c.name, status: c.status, daily: c.daily })) : [];
@@ -94,7 +94,7 @@ function ozonReports() {
   }) : [];
   return {
     forecast: seller.on ? db.raw.ozon?.forecast || null : null,
-    comparison, windows, campaigns, config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
+    comparison, windows, campaigns, auth:authEnabled(), telegramDigest:digestStatus(db), config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
     backup: { ...backupStatus(), downloadAllowed: authEnabled() },
     catalog: seller.on ? db.raw.ozon?.catalog || null : null,
     seller: { on: seller.on, at: seller.at, error: seller.error },
@@ -149,6 +149,8 @@ async function handle(req, res) {
 
   if (method === 'GET' && p === '/api/health') return send(res, 200, { ok: true });
 
+  if (method !== 'GET' && !sameOrigin(req)) throw fail(403, 'Запрос с чужого сайта отклонён');
+
   // Вход по паролю
   if (p === '/login' && authEnabled()) {
     if (method === 'GET') { res.writeHead(200, HTML_HEADERS); return res.end(loginPage()); }
@@ -175,8 +177,6 @@ async function handle(req, res) {
     res.writeHead(302, { Location: '/login' });
     return res.end();
   }
-  if (method !== 'GET' && !sameOrigin(req)) throw fail(403, 'Запрос с чужого сайта отклонён');
-
   // OZON_ONLY=1 — отдельный сервис «Аналитика Ozon»: на главной сразу эта страница, BrandOS не показывается
   const ozonOnly = process.env.OZON_ONLY === '1';
   if (method === 'GET' && (p === '/' || p === '/index.html')) {
@@ -218,7 +218,7 @@ async function handle(req, res) {
   }
   if (method === 'GET' && p === '/api/dashboard') return send(res, 200, dashboard());
   if (method === 'GET' && p === '/api/status') {
-    return send(res, 200, { sources: sourceStatus(), syncing: isSyncing(), lastSync: getDb().lastSync, ai: aiEnabled(), auth: authEnabled() });
+    return send(res, 200, { sources: sourceStatus(), syncing: isSyncing(), lastSync: getDb().lastSync, ai: aiEnabled(), auth: authEnabled(), telegramDigest: digestStatus() });
   }
   if (method === 'POST' && p === '/api/sync') {
     syncAll().catch(e => console.error('[sync]', e.message));
@@ -382,7 +382,7 @@ server.listen(PORT, HOST, () => {
     monitor();setInterval(monitor,60000).unref();
   }
   applyPlan();   // задачи «Плана магазина» из OZON_PLAN, если план обновился
-  setInterval(() => maybeSendDigests().catch(e => console.error('[telegram]', e.message)), 60000).unref();
+  setInterval(() => { if (!isSyncing()) maybeSendDigests().catch(e => console.error('[telegram]', e.message)); }, 60000).unref();
   startTelegram();
 });
 
