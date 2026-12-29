@@ -52,3 +52,35 @@ test('access status from stale or old snapshots is unknown, independent of subsc
   r=buildOzonMonitor(db,['ozon','ozonPerf'],now);
   assert.equal(r.capabilities.funnel,'unknown');assert.equal(r.capabilities.finance,'unknown');
 });
+
+test('freshness respects scheduler interval and records stale transition without a new sync',()=>{
+  const db=fixture();
+  assert.equal(recordOzonMonitor(db,['ozon'],now),true);
+  const later=new Date(now.getTime()+91*60000);
+  assert.equal(buildOzonMonitor(db,['ozon'],later,30).sources[0].state,'stale');
+  assert.equal(buildOzonMonitor(db,['ozon'],later,120).sources[0].state,'ok');
+  assert.equal(recordOzonMonitor(db,['ozon'],later),true);
+  assert.equal(db.state.ozonMonitorV1[0].sources[0].state,'stale');
+  assert.equal(recordOzonMonitor(db,['ozon'],later),false);
+});
+
+test('access transition compares source dates rather than snapshot dates',async()=>{
+ const {buildAccessTransition}=await import('../lib/ozonMonitor.js');
+ const db=fixture();db.raw.ozon.access={finance:'available',analytics:'extended',stock:'warehouse'};
+ const before=new Date('2026-12-31T20:30:00Z');
+ db.status.ozon.lastOkAt=before.toISOString();db.status.ozonPerf.lastOkAt=before.toISOString();
+ const b=buildOzonMonitor(db,['ozon','ozonPerf'],before);
+ const after=new Date('2026-12-31T21:20:00Z');
+ const cached=buildOzonMonitor(db,['ozon','ozonPerf'],after);
+ let t=buildAccessTransition([b],cached);
+ assert.ok(t.rows.every(r=>r.after===null));
+ db.status.ozon.lastOkAt=after.toISOString();db.raw.ozon.access.analytics='basic';
+ const fresh=buildOzonMonitor(db,['ozon','ozonPerf'],after);
+ t=buildAccessTransition([b],fresh);
+ assert.equal(t.rows.find(r=>r.key==='funnel').comparison,'changed');
+ assert.equal(t.rows.find(r=>r.key==='finance').comparison,'unchanged');
+ assert.equal(t.rows.find(r=>r.key==='advertising').comparison,'pending');
+ db.status.ozon.ok=false;
+ t=buildAccessTransition([b],buildOzonMonitor(db,['ozon','ozonPerf'],after));
+ assert.equal(t.rows.find(r=>r.key==='finance').comparison,'pending');
+});

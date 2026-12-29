@@ -18,7 +18,7 @@ import { applyPlan } from './lib/planSync.js';
 import { runDecisions, maybeDailyRun, refreshStatuses, act, isRunning } from './lib/decisions.js';
 import { authEnabled, publicAccess, checkStartup, isAuthed, checkPassword, tooManyFails, clientIp, makeSession, sessionCookie, clearCookie, sameOrigin, loginPage } from './lib/auth.js';
 import { stopTelegram } from './lib/telegram.js';
-import { buildOzonMonitor, recordOzonMonitor } from './lib/ozonMonitor.js';
+import { buildOzonMonitor, recordOzonMonitor, buildAccessTransition } from './lib/ozonMonitor.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 loadEnv(path.join(ROOT, '.env'));
@@ -65,7 +65,7 @@ function dashboard() {
 
 // Отчёты для ozon.html: только из подключённых источников
 function monitorReports(db,on) {
-  try { return {current:buildOzonMonitor(db,on),history:db.state?.ozonMonitorV1||[]}; }
+  try { const current=buildOzonMonitor(db,on,new Date(),getSettings().syncMinutes),history=db.state?.ozonMonitorV1||[]; return {current,history,transition:buildAccessTransition(history,current)}; }
   catch(e) { console.error('[monitor]',e.message); return {current:null,history:[],error:'Мониторинг временно недоступен'}; }
 }
 function ozonReports() {
@@ -384,7 +384,7 @@ server.listen(PORT, HOST, () => {
   setInterval(daily, 60000).unref();
   // Только OZON_ONLY: хранение одного обновляемого среза в сутки, без дополнительных API вызовов.
   if(process.env.OZON_ONLY==='1'){
-    const monitor=()=>{if(isSyncing())return;try{if(recordOzonMonitor(getDb(),enabledKeys()))saveDb();}catch(e){console.error('[monitor]',e.message);}};
+    const monitor=()=>{if(isSyncing())return;try{if(recordOzonMonitor(getDb(),enabledKeys(),new Date(),getSettings().syncMinutes))saveDb();}catch(e){console.error('[monitor]',e.message);}};
     monitor();setInterval(monitor,60000).unref();
   }
   applyPlan();   // задачи «Плана магазина» из OZON_PLAN, если план обновился
