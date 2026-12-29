@@ -224,28 +224,73 @@ test('Telegram: ежедневная сводка и недельный отчё
   assert.equal(visibleCamp({ name: 'Целевой Голень 24,09', daily: [] }), true);
 
   // Время отправки: не раньше 9:00 МСК, один раз в день, только когда данные по вчерашний день
-  db.state.digestDay = '';
-  const d7 = db.raw.ozon.windows.find(x => x.key === 'd7');
-  const at = iso => new Date(iso);
-  d7.to = '2026-10-11';
-  assert.equal(dueDigests(db, at('2026-10-12T05:00:00Z')).length, 0, '8:00 МСК — рано');
-  for (const key of ['reportsError','analyticsError','stockError']) {
-    db.raw.ozon[key] = '403';
-    assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 0, key);
-    assert.equal(db.state.digestDay, '', 'не отмечаем сводку отправленной при сбое');
-    db.raw.ozon[key] = null;
+  const {planWindows}=await import('../lib/ozonReports.js');
+  const {maybeSendDigests,digestStatus}=await import('../lib/telegram.js');
+  const {saveDb}=await import('../lib/db.js');
+  const original=structuredClone(db), at=iso=>new Date(iso), now=at('2026-10-12T06:30:00Z');
+  const period=planWindows(now);
+  db.state.digestDay='';
+  db.raw.ozon.windows=db.raw.ozon.windows.map(w=>{
+    const e=period.find(x=>x.key===w.key);
+    return {...w,...e,accruals:{...w.accruals,period:{from:e.from,to:e.to},loadedAt:'2026-10-12T06:00:00Z'}};
+  });
+  db.raw.ozonPerf.windows=db.raw.ozonPerf.windows.map(w=>{
+    const e=period.find(x=>x.key===w.key);
+    return {...w,...e,ads:w.ads?{...w.ads,period:{from:e.from,to:e.to}}:null};
+  });
+  for(const k of ['ozon','ozonPerf']) db.status[k]={ok:true,lastOkAt:'2026-10-12T06:00:00Z'};
+  const env={token:process.env.TELEGRAM_BOT_TOKEN,chats:process.env.TELEGRAM_ALLOWED_CHATS,hour:process.env.TELEGRAM_DIGEST_HOUR};
+  const oldFetch=globalThis.fetch;
+  try {
+    process.env.TELEGRAM_BOT_TOKEN='test-only';
+    process.env.TELEGRAM_ALLOWED_CHATS='100,200,100';
+    process.env.TELEGRAM_DIGEST_HOUR='9';
+    assert.equal(dueDigests(db, at('2026-10-12T05:00:00Z')).length, 0);
+    for (const [source,field] of [['ozon','reportsError'],['ozon','analyticsError'],['ozon','stockError'],['ozonPerf','reportsError']]) {
+      const saved=db.raw[source][field]; db.raw[source][field]='403';
+      assert.equal(dueDigests(db,now).length,0,field);
+      db.raw[source][field]=saved;
+    }
+    for(const key of ['ozon','ozonPerf']){
+      const saved=db.status[key]; db.status[key]={ok:false};
+      assert.equal(dueDigests(db,now).length,0,key);
+      db.status[key]={ok:true,lastOkAt:'2026-10-11T20:00:00Z'};
+      assert.equal(dueDigests(db,now).length,0,'старый успешный запрос');
+      db.status[key]=saved;
+    }
+    assert.equal(dueDigests(db,now).length,2);
+    assert.equal(db.state.digestDay,'','проверка готовности не отмечает доставку');
+    const calls=[];
+    let fail=true;
+    globalThis.fetch=async(url,opts)=>{
+      assert.match(String(url), /api.telegram.org/);
+      const body=JSON.parse(opts.body), kind=body.text.includes('итоги недели')?'weekly':'daily';
+      calls.push([body.chat_id,kind]);
+      const bad=fail&&body.chat_id==='200'&&kind==='weekly';
+      return new Response(JSON.stringify(bad?{ok:false}:{ok:true,result:{message_id:calls.length}}),{status:200});
+    };
+    await Promise.all([maybeSendDigests(now),maybeSendDigests(now)]);
+    assert.equal(calls.length,4,'два чата по два сообщения без дублей');
+    assert.equal(digestStatus(db,now).state,'partial');
+    assert.equal(digestStatus(db,now).sent,3);
+    assert.equal(db.state.digestDay,'');
+    await maybeSendDigests(at('2026-10-12T06:31:00Z'));
+    assert.equal(calls.length,4,'пауза после ошибки');
+    fail=false;
+    await maybeSendDigests(at('2026-10-12T06:36:00Z'));
+    assert.deepEqual(calls.at(-1),['200','weekly']);
+    assert.equal(calls.length,5);
+    assert.equal(digestStatus(db,now).state,'sent');
+    assert.equal(db.state.digestDay,'2026-10-12');
+    await maybeSendDigests(at('2026-10-12T07:00:00Z'));
+    assert.equal(calls.length,5);
+    db.state.digestDay=''; db.raw.ozon.windows[0].from='2026-10-01';
+    assert.equal(dueDigests(db,now).length,0,'неверное окно');
+  } finally {
+    globalThis.fetch=oldFetch;
+    for(const [key,val] of [['TELEGRAM_BOT_TOKEN',env.token],['TELEGRAM_ALLOWED_CHATS',env.chats],['TELEGRAM_DIGEST_HOUR',env.hour]]) { if(val===undefined)delete process.env[key];else process.env[key]=val; }
+    Object.assign(db,original); saveDb();
   }
-  for (const key of ['ozon','ozonPerf']) {
-    const saved = db.status[key];
-    db.status[key] = {ok:false};
-    assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 0, key);
-    assert.equal(db.state.digestDay, '');
-    db.status[key] = saved;
-  }
-  assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 2, 'понедельник 9:30 — сводка и недельный отчёт');
-  assert.equal(dueDigests(db, at('2026-10-12T07:00:00Z')).length, 0, 'второй раз за день не шлём');
-  db.state.digestDay = ''; d7.to = '2026-10-10';
-  assert.equal(dueDigests(db, at('2026-10-12T07:00:00Z')).length, 0, 'данные не по вчерашний день — ждём синхронизацию');
 });
 
 test('План магазина из артефакта: разбор HTML и обновление чек-листа с сохранением отметок', async () => {
