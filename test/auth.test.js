@@ -60,6 +60,7 @@ test('PUBLIC_ACCESS=1 — открывается без пароля', async () 
     const st = JSON.parse((await req('http://127.0.0.1:3963/api/status')).body);
     assert.equal(st.auth, false);
     assert.equal((await req('http://127.0.0.1:3963/api/ozon/backup/download')).status, 403);
+    assert.equal((await req('http://127.0.0.1:3963/api/ozon/backup/snapshot?date=2026-12-29')).status,403);
     assert.match(log, /открыт без пароля/);
   } finally { p.kill(); }
 });
@@ -71,6 +72,7 @@ test('без входа: страница ведёт на /login, API отвеч
   assert.equal((await req(base + '/api/store/docs')).status, 401);
   assert.equal((await req(base + '/api/docs/abc/file')).status, 401);
   assert.equal((await req(base + '/api/ozon/backup/download')).status, 401);
+  assert.equal((await req(base+'/api/ozon/backup/snapshot?date=2026-12-29')).status,401);
   assert.equal((await req(base + '/api/health')).status, 200);
   const lp = await req(base + '/login');
   assert.equal(lp.status, 200); assert.match(lp.body, /Дашборд закрыт паролем/);
@@ -111,6 +113,15 @@ test('запрос с чужого сайта отклоняется, со св�
   assert.match(backup.headers['content-disposition'], /^attachment;/);
   assert.equal(backup.headers['cache-control'], 'no-store');
   assert.deepEqual(JSON.parse(backup.body), JSON.parse(fs.readFileSync(path.join(DIR,'data','db.json'),'utf8')));
+  const date=fs.readdirSync(path.join(DIR,'data','db-backups')).find(x=>x.endsWith('.json.gz')).slice(3,13);
+  const snapshot=await req(base+'/api/ozon/backup/snapshot?date='+date,{headers:{cookie}});
+  assert.equal(snapshot.status,200);
+  assert.match(snapshot.headers['content-disposition'],/snapshot-/);
+  assert.equal(snapshot.headers['cache-control'],'no-store');
+  assert.ok(JSON.parse(snapshot.body).raw);
+  assert.equal((await req(base+'/api/ozon/backup/snapshot?date=../../db',{headers:{cookie}})).status,400);
+  assert.equal((await req(base+'/api/ozon/backup/snapshot?date=2000-01-01',{headers:{cookie}})).status,404);
+
 });
 
 test('повреждённая cookie и чужой origin при входе/выходе не проходят', async () => {
