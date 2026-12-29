@@ -194,7 +194,7 @@ test('Telegram: ежедневная сводка и недельный отчё
   assert.match(d, /сводка за 7 дней/);
   assert.match(d, /Реклама «Поиск B1»/, 'кампания с расходом попадает в рекомендации');
   assert.match(d, /просрочено \(01\.01\): Старая задача/);
-  assert.match(d, /поставить 300 шт/, 'остатка 30 шт при 2 шт/день (15 дн. < 20) — поставка кратно 300');
+  assert.match(d, /проверить расчёт поставки 300 шт/, 'остатка 30 шт при 2 шт/день (15 дн. < 20) — поставка кратно 300');
   // Блок «Вчера» — из аналитики по дням (выручка заказов, штуки, показы, выкупы)
   const { yesterdayLines } = await import('../lib/ozonDigest.js');
   const keep = db.raw.ozon.days;
@@ -205,7 +205,7 @@ test('Telegram: ежедневная сводка и недельный отчё
   assert.match(y, /Конверсия из показа в заказ: 0,32%/);
   assert.match(y, /Выкуплено товаров: 45 шт ⬆️ \(\+29%\)/);
   assert.match(y, /Продвижение вчера/); assert.match(y, /Расход: 500 ₽/, 'кампания тратит 500 ₽ в день');
-  assert.match(y, /SKU к срочной поставке/);
+  assert.match(y, /SKU с риском обнуления \(остатка меньше 7 дн\.\): 0 шт/);
   assert.match(y, /CTR: 1,00% .*\(клики 20 из 2\s000 показов\)/);
   db.raw.ozon.days = keep;
   const w = weeklyDigest(db);
@@ -229,6 +229,19 @@ test('Telegram: ежедневная сводка и недельный отчё
   const at = iso => new Date(iso);
   d7.to = '2026-10-11';
   assert.equal(dueDigests(db, at('2026-10-12T05:00:00Z')).length, 0, '8:00 МСК — рано');
+  for (const key of ['reportsError','analyticsError','stockError']) {
+    db.raw.ozon[key] = '403';
+    assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 0, key);
+    assert.equal(db.state.digestDay, '', 'не отмечаем сводку отправленной при сбое');
+    db.raw.ozon[key] = null;
+  }
+  for (const key of ['ozon','ozonPerf']) {
+    const saved = db.status[key];
+    db.status[key] = {ok:false};
+    assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 0, key);
+    assert.equal(db.state.digestDay, '');
+    db.status[key] = saved;
+  }
   assert.equal(dueDigests(db, at('2026-10-12T06:30:00Z')).length, 2, 'понедельник 9:30 — сводка и недельный отчёт');
   assert.equal(dueDigests(db, at('2026-10-12T07:00:00Z')).length, 0, 'второй раз за день не шлём');
   db.state.digestDay = ''; d7.to = '2026-10-10';
@@ -303,33 +316,43 @@ test('старые финансовые методы отключены — на
   const raw = getDb().raw.ozon;
   const cur = raw.reports.filter(d => d.type === 'accruals').at(-1);
   const it = cur.data.items[555];
-  assert.deepEqual(it.sold, { soldQty: 2, retQty: 0, soldAmt: 2400, soldLoyal: 600, retAmt: 0, retLoyal: 0 }, 'выручка по цене продавца: 2400 + 600 баллов');
+  assert.deepEqual(it.sold, { soldQty: 2, retQty: 0, soldAmt: 3000, soldLoyal: 0, retAmt: 0, retLoyal: 0 }, '3000 уже согласованы с начислением; отдельные баллы не добавляем');
   assert.equal(it.fees.commission, 900); assert.equal(it.fees.logistics, 300); assert.equal(it.fees.acquiring, 100);
   assert.equal(cur.data.adsSub, 990, 'подписка без товара');
+  assert.ok(calls.some(c => c.url.includes('/v1/finance/accrual/by-day')), 'резервный метод действительно использован');
   assert.equal(raw.finance[1].payout, 710, 'к выплате = сумма начислений месяца');
   installMock();
   await syncAll();
 });
 
 test('ошибка в начислениях не ломает основную синхронизацию Ozon', async () => {
-  installMock({ 'api-seller.ozon.ru/v3/finance/transaction/list': 403 });
+  const saved = structuredClone(getDb().raw.ozon.reports.filter(d => d.type === 'accruals'));
+  installMock({ 'api-seller.ozon.ru/v3/finance/transaction/list': 403, 'api-seller.ozon.ru/v1/finance/accrual/by-day': 403 });
   await syncAll();
   const oz = sourceStatus().find(s => s.key === 'ozon');
-  assert.equal(oz.error, null);
-  assert.ok(getDb().raw.ozon.reports.some(d => d.type === 'accruals'), 'закрытые месяцы остаются из прошлой синхронизации');
+  assert.equal(oz.ok, true, 'другие методы обновились');
+  assert.match(oz.error, /403/);
+  assert.deepEqual(getDb().raw.ozon.reports.filter(d => d.type === 'accruals'), saved, 'начисления и их даты сохранены');
   assert.match(getDb().raw.ozon.reportsError, /нет доступа \(403\)/);
   installMock();
   await syncAll();
 });
 
 test('ошибка ключа показывается понятным текстом, прошлые данные сохраняются', async () => {
+  const saved = structuredClone(getDb().raw.ozon), lastOk = sourceStatus().find(s => s.key === 'ozon').lastOkAt;
   installMock({ 'api-seller.ozon.ru': 401 });
   await syncAll();
   const oz = sourceStatus().find(s => s.key === 'ozon');
   assert.equal(oz.ok, false);
   assert.match(oz.error, /Ozon Seller \(\/v[^)]+\): ключ не принят \(401\)/, 'в ошибке виден адрес метода');
   assert.ok(!oz.error.includes('oz-test'), 'ключ в тексте ошибки');
-  assert.ok(getDb().raw.ozon.sales.length > 0, 'прошлые данные Ozon остались');
+  assert.deepEqual(getDb().raw.ozon, saved, 'прошлые данные Ozon остались');
+  assert.equal(oz.lastOkAt, lastOk, 'дата успеха не изменилась');
+  installMock({ 'api-seller.ozon.ru': 403 });
+  await syncAll();
+  assert.equal(sourceStatus().find(s => s.key === 'ozon').ok, false);
+  assert.deepEqual(getDb().raw.ozon, saved);
+  assert.equal(sourceStatus().find(s => s.key === 'ozon').lastOkAt, lastOk);
   installMock();
 });
 
