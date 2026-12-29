@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { periodOzz, allocateVerifiedAccruals, allocateVerifiedComparison } from './lib/ozonOzz.js';
 import { loadEnv } from './lib/env.js';
-import { getDb, saveDb, backupDb, backupStatus, readDbBackup } from './lib/db.js';
+import { getDb, saveDb, backupDb, backupStatus, readDbBackup, readDailyBackup } from './lib/db.js';
 import { getSettings } from './lib/settings.js';
 import { buildDashboard } from './lib/aggregate.js';
 import { syncAll, isSyncing, enabledKeys, sourceStatus, startScheduler, crmSource } from './lib/sync.js';
@@ -189,14 +189,20 @@ async function handle(req, res) {
     return fs.createReadStream(path.join(ROOT, 'ozon.html')).pipe(res);
   }
   // Полная база никогда не доступна в публичном режиме, даже по прямой ссылке.
-  if (method === 'GET' && p === '/api/ozon/backup/download') {
+  if (method === 'GET' && (p === '/api/ozon/backup/download' || p === '/api/ozon/backup/snapshot')) {
     if (!authEnabled() || !isAuthed(req)) throw fail(403, 'Скачивание базы доступно только после входа по паролю');
-    const buffer = readDbBackup();
+    const snapshot=p.endsWith('/snapshot'), day=url.searchParams.get('date');
+    let buffer;
+    if(snapshot) {
+      if(!day || !/^\d{4}-\d{2}-\d{2}$/.test(day))throw fail(400,'Укажите дату копии');
+      try { buffer=readDailyBackup(day); }
+      catch(e) { throw fail(e.code==='ENOENT'?404:409,'Снимок отсутствует или не прошёл проверку'); }
+    } else buffer=readDbBackup();
     if (!buffer) throw fail(404, 'Сохранённая база ещё не создана');
-    const date = new Date().toISOString().slice(0,10);
+    const date = snapshot ? day : new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Disposition': 'attachment; filename="ozon-db-' + date + '.json"',
+      'Content-Disposition': 'attachment; filename="ozon-db-' + (snapshot?'snapshot-':'') + date + '.json"',
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'
     });
     return res.end(buffer);

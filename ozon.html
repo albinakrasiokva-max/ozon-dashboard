@@ -3221,8 +3221,11 @@ function renderData() {
     <div class="panel"><div class="panel-head"><h2>Резервная копия</h2><p>Себестоимость, категории, план, ставки и срезы можно сохранить в файл и перенести в другой браузер. Отчёты в копию не входят — их проще загрузить заново.</p></div>
       <div class="form-row"><button class="btn" id="exportBtn">Скачать настройки</button><label class="btn" for="importInput">Загрузить настройки</label><input type="file" id="importInput" accept=".json" hidden>
       <button class="btn danger" id="resetBtn">Удалить все данные</button></div></div>
-    ${S.api?.backup ? `<div class="panel"><div class="panel-head"><h2>Резервные копии серверной базы</h2><p>Ежедневный снимок db.json по московскому времени, до 7 копий на диске Railway. Отдельные Excel и настройки, сохранённые только в браузере, не входят.</p></div>
-      <p>${S.api.backup.error ? '<span class="neg">'+esc(S.api.backup.error)+'</span>' : 'Копий: '+esc(String(S.api.backup.count))+' · Последняя: '+(S.api.backup.latest?esc(isoToRu(S.api.backup.latest)):'ещё нет')}</p>
+    ${S.api?.backup ? `<div class="panel"><div class="panel-head"><h2>Резервные копии серверной базы</h2><p>Ежедневный снимок db.json по московскому времени, до 7 проверенных копий на диске Railway. Отдельные Excel и настройки, сохранённые только в браузере, не входят.</p></div>
+      <p>Копий: ${esc(String(S.api.backup.count))} · Проверено: ${S.api.backup.verifiedCount==null?'—':esc(String(S.api.backup.verifiedCount))} · Последняя исправная: ${S.api.backup.latestVerified?esc(isoToRu(S.api.backup.latestVerified)):'не подтверждена'}</p>
+      ${S.api.backup.error?'<p class="neg">'+esc(S.api.backup.error)+'</p>':''}
+      ${S.api.backup.todayVerified===false?'<p class="warn">Сегодняшний снимок ещё не подтверждён.</p>':''}
+      ${(S.api.backup.snapshots||[]).length?`<ul class="small">${S.api.backup.snapshots.slice().reverse().map(x=>`<li>${esc(isoToRu(x.date))} — <span class="${x.valid?'pos':'neg'}">${x.valid?'архив и JSON проверены':'проверка не пройдена'}</span>${x.valid&&S.api.backup.downloadAllowed?` · <a href="/api/ozon/backup/snapshot?date=${encodeURIComponent(x.date)}" download>Скачать JSON</a>`:''}</li>`).join('')}</ul>`:''}
       <p class="muted">Храните копию также на компьютере: локальные снимки не защищают от потери всего диска.</p>
       ${S.api.backup.downloadAllowed ? '<a class="btn" href="/api/ozon/backup/download" download>Скачать серверную базу JSON</a>' : '<p class="muted">Скачивание через сайт закрыто до настройки пароля входа. Можно скачать файл через защищённую консоль Railway.</p>'}
     </div>` : ''}
