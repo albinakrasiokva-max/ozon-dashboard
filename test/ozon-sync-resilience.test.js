@@ -14,8 +14,8 @@ const ok=x=>Response.json(x);
 const deny=()=>Response.json({message:'test permission'},{status:403});
 const op={operation_date:yesterday,operation_type_name:'Доставка покупателю',amount:80,accruals_for_sale:100,sale_commission:-20,items:[{sku:1,name:'Test'}],services:[]};
 
-async function run(analyticsMode,stockMode='fallback',financialMode='ok',forecastBuyouts='ok'){
-  const db=getDb();db.state={};db.raw={ozon:structuredClone(prior)};db.store={ozonConfig:{tax:6,costs:{1:10}}};
+async function run(analyticsMode,stockMode='fallback',financialMode='ok',forecastBuyouts='ok',state={}){
+  const db=getDb();db.state=state;db.raw={ozon:structuredClone(prior)};db.store={ozonConfig:{tax:6,costs:{1:10}}};
   const old=globalThis.fetch, calls=[];
   globalThis.fetch=async (url,opts)=>{
     const path=new URL(url).pathname,b=JSON.parse(opts.body);calls.push({path,b});
@@ -31,7 +31,11 @@ async function run(analyticsMode,stockMode='fallback',financialMode='ok',forecas
       case '/v3/finance/transaction/list':return ['denied','fallback','malformed'].includes(financialMode)?deny():ok({result:{operations:yesterday>=b.filter.date.from.slice(0,10)&&yesterday<=b.filter.date.to.slice(0,10)?[op]:[],page_count:1}});
       case '/v1/finance/accrual/types':return ok({accrual_types:[]});
       case '/v1/finance/accrual/by-day':return financialMode==='denied'?deny():financialMode==='malformed'?ok({unexpected:true}):ok({accruals:[]});
-      case '/v1/finance/products/buyout':return forecastBuyouts==='malformed'&&b.date_to===yesterday?ok({unexpected:true}):ok({products:[]});
+      case '/v1/finance/products/buyout':
+        if(forecastBuyouts==='malformed-all'||(forecastBuyouts==='malformed'&&b.date_to===yesterday))return ok({unexpected:true});
+        if(forecastBuyouts==='malformed-row')return ok({products:[{sku:1,qty:1}]});
+        if(forecastBuyouts==='populated')return ok({products:[{sku:1,quantity:2,amount:'123,45'}]});
+        return ok({products:[]});
       case '/v3/finance/transaction/totals':return ok({result:{accruals_for_sale:100,sale_commission:-20}});
       default:throw Error('Unexpected request: '+path);
     }
@@ -112,4 +116,21 @@ test('неизвестный формат выкупов не считается
   const {raw}=await run('extended','warehouse','ok','malformed');
   assert.equal(raw.forecast.dataset,null);
   assert.ok(raw.reports.some(d=>d.type==='accruals'));
+});
+
+test('некорректные месячные выкупы не стирают сохранённые суммы и время успешной загрузки',async()=>{
+  await run('extended','warehouse','ok','populated');
+  const state=structuredClone(getDb().state);
+  for(const c of Object.values(state.ozonMonths))c.buyoutsAt=1;
+  for(const mode of ['malformed-all','malformed-row']){
+    const {raw}=await run('extended','warehouse','ok',mode,structuredClone(state));
+    const current=getDb().state.ozonMonths;
+    for(const [month,c] of Object.entries(current)){
+      assert.deepEqual(c.buyouts,[{sku:1,qty:2,amount:123.45}]);
+      assert.equal(c.buyoutsAt,1);
+      assert.equal(raw.reports.find(r=>r.id==='api-accruals-'+month).data.items[1].buyout,123.45);
+    }
+  }
+  const {raw}=await run('extended','warehouse','ok','ok',structuredClone(state));
+  for(const r of raw.reports.filter(r=>r.type==='accruals'))assert.deepEqual(r.data.buyouts,[], 'валидный пустой отчёт обновляется');
 });
