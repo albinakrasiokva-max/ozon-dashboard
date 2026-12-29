@@ -134,3 +134,30 @@ test('некорректные месячные выкупы не стирают
   const {raw}=await run('extended','warehouse','ok','ok',structuredClone(state));
   for(const r of raw.reports.filter(r=>r.type==='accruals'))assert.deepEqual(r.data.buyouts,[], 'валидный пустой отчёт обновляется');
 });
+
+test('Performance: неполный ответ дневной статистики не является нулевым отчётом; при сбое месяца сохраняем отчёты',async()=>{
+  const {sync:syncPerf}=await import('../lib/connectors/ozonPerf.js');
+  const db=getDb(), old=globalThis.fetch;
+  const previous={reports:[{type:'ads',period:{from:'2026-12-01',to:'2026-12-20'},data:{campaigns:[{spend:125}]}}],windows:[{key:'d7',ads:null}],comparison:[],ozz:{}};
+  db.raw.ozonPerf=structuredClone(previous);
+  let count=0,failFirst=true;
+  globalThis.fetch=async url=>{
+    const p=new URL(url).pathname;
+    if(p==='/api/client/token')return ok({access_token:'test'});
+    if(p==='/api/client/campaign')return ok({list:[]});
+    if(p==='/api/client/statistics/daily/json'){
+      count++;
+      return count===1&&!failFirst?ok({rows:[]}):ok({unexpected:true});
+    }
+    return deny();
+  };
+  try{
+    await assert.rejects(syncPerf(),/неполный ответ/);
+    failFirst=false; count=0;
+    const raw=await syncPerf();
+    assert.match(raw.reportsError,/неполный ответ/);
+    assert.deepEqual(raw.reports,previous.reports);
+    assert.deepEqual(raw.windows,previous.windows);
+    assert.deepEqual(raw.campaigns,[]);
+  }finally{globalThis.fetch=old;}
+});
