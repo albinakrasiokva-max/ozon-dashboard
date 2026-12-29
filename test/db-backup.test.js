@@ -28,7 +28,7 @@ test('daily Moscow snapshot preserves source, does not replace existing snapshot
   fs.writeFileSync(f, JSON.stringify({...seed, lastSync:'later'}));
   mod.backupDb(day);
   assert.deepEqual(JSON.parse(gunzipSync(fs.readFileSync(file))), seed);
-  assert.deepEqual(mod.backupStatus(), {count:1,latest:'2026-12-29',error:null});
+  assert.deepEqual(mod.backupStatus(day), {count:1,latest:'2026-12-29',verifiedCount:1,latestVerified:'2026-12-29',todayVerified:true,snapshots:[{date:'2026-12-29',valid:true}],error:null});
 });
 test('keeps seven newest daily copies, never deletes unrelated files', async t => {
   const {mod,b} = await isolated(t);
@@ -84,4 +84,61 @@ test('backup write failure prevents primary overwrite', async t=>{
   fs.writeFileSync(b,'not a directory');
   assert.throws(()=>mod.saveDb(),/Резервное копирование/);
   assert.deepEqual(JSON.parse(fs.readFileSync(f)),seed);
+});
+
+test('изменённый архив обнаруживается повторно, даже когда имя не изменилось',async t=>{
+  const {mod,f,b}=await isolated(t);
+  const now=new Date('2026-12-29T12:00:00Z');
+  mod.backupDb(now);
+  assert.equal(mod.backupStatus(now).todayVerified,true);
+  const file=path.join(b,'db-2026-12-29.json.gz');
+  const bytes=fs.readFileSync(file);
+  bytes[0]^=255;
+  fs.writeFileSync(file,bytes);
+  const st=mod.backupStatus(now);
+  assert.equal(st.verifiedCount,0);
+  assert.equal(st.todayVerified,false);
+  assert.equal(st.latestVerified,null);
+  assert.match(st.error,/повреждённые/);
+  assert.throws(()=>mod.readDailyBackup('2026-12-29'));
+  assert.throws(()=>mod.backupDb(now),/Повреждён сегодняшний/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f)),seed);
+});
+
+test('повреждённая старая копия не занимает место одной из семи исправных',async t=>{
+  const {mod,b}=await isolated(t);
+  for(let i=1;i<=7;i++)mod.backupDb(new Date('2026-12-'+String(i).padStart(2,'0')+'T12:00:00Z'));
+  fs.writeFileSync(path.join(b,'db-2026-12-03.json.gz'),'broken');
+  mod.backupDb(new Date('2026-12-08T12:00:00Z'));
+  const st=mod.backupStatus(new Date('2026-12-08T12:00:00Z'));
+  assert.equal(st.count,8);
+  assert.equal(st.verifiedCount,7);
+  assert.equal(st.snapshots.find(x=>x.date==='2026-12-03').valid,false);
+  assert.ok(fs.existsSync(path.join(b,'db-2026-12-01.json.gz')));
+  mod.backupDb(new Date('2026-12-09T12:00:00Z'));
+  assert.equal(mod.backupStatus().verifiedCount,7);
+  assert.ok(!fs.existsSync(path.join(b,'db-2026-12-01.json.gz')));
+  assert.ok(fs.existsSync(path.join(b,'db-2026-12-03.json.gz')));
+});
+
+test('пробное восстановление создаёт независимую базу и не заменяет исходную',async t=>{
+  const {mod,f,b}=await isolated(t);
+  mod.backupDb(new Date('2026-12-29T12:00:00Z'));
+  const changed={...seed,lastSync:'newer'};
+  fs.writeFileSync(f,JSON.stringify(changed));
+  const dest=path.join(path.dirname(f),'recovery-test');
+  const result=mod.exportRestoreCandidate('2026-12-29',dest);
+  assert.equal(result.date,'2026-12-29');
+  const original=process.env.DATA_DIR;
+  try{
+    process.env.DATA_DIR=dest;
+    const restored=await import('../lib/db.js?restore='+encodeURIComponent(dest));
+    assert.deepEqual(restored.getDb(),seed);
+  }finally{process.env.DATA_DIR=original;}
+  assert.deepEqual(JSON.parse(fs.readFileSync(f)),changed);
+  assert.throws(()=>mod.exportRestoreCandidate('2026-12-29',path.dirname(f)),{code:'EEXIST'});
+  assert.throws(()=>mod.exportRestoreCandidate('2026-12-29',dest),{code:'EEXIST'});
+  assert.throws(()=>mod.readDailyBackup('../db'));
+  assert.throws(()=>mod.readDailyBackup('2026-02-30'));
+  assert.equal(fs.statSync(path.join(dest,'db.json')).mode&0o077,0);
 });
