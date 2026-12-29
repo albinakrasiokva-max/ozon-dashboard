@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { periodOzz, allocateVerifiedAccruals, allocateVerifiedComparison } from './lib/ozonOzz.js';
 import { loadEnv } from './lib/env.js';
 import { getDb, saveDb, backupDb, backupStatus, readDbBackup, readDailyBackup } from './lib/db.js';
+import { driveBackupStatus, maybeDriveBackup } from './lib/driveBackup.js';
 import { getSettings } from './lib/settings.js';
 import { buildDashboard } from './lib/aggregate.js';
 import { syncAll, isSyncing, enabledKeys, sourceStatus, startScheduler, crmSource } from './lib/sync.js';
@@ -95,7 +96,7 @@ function ozonReports() {
   return {
     forecast: seller.on ? db.raw.ozon?.forecast || null : null,
     comparison, windows, campaigns, auth:authEnabled(), telegramDigest:digestStatus(db), config: db.store.ozonConfig || null, monitor: monitorReports(db,on),
-    backup: { ...backupStatus(), downloadAllowed: authEnabled() },
+    backup: { ...backupStatus(), external:driveBackupStatus(), downloadAllowed: authEnabled() },
     catalog: seller.on ? db.raw.ozon?.catalog || null : null,
     seller: { on: seller.on, at: seller.at, error: seller.error },
     perf: { on: perf.on, at: perf.at, error: perf.error, ozzError: Object.values(ozz||{}).findLast(x=>x.error)?.error||null },
@@ -386,6 +387,8 @@ server.listen(PORT, HOST, () => {
   if(process.env.OZON_ONLY==='1'){
     const monitor=()=>{if(isSyncing())return;try{if(recordOzonMonitor(getDb(),enabledKeys(),new Date(),getSettings().syncMinutes))saveDb();}catch(e){console.error('[monitor]',e.message);}};
     monitor();setInterval(monitor,60000).unref();
+    const external=()=>{if(!isSyncing())maybeDriveBackup().catch(()=>console.error('[drive-backup] unexpected error'));};
+    external();setInterval(external,15*60000).unref();
   }
   applyPlan();   // задачи «Плана магазина» из OZON_PLAN, если план обновился
   setInterval(() => { if (!isSyncing()) maybeSendDigests().catch(e => console.error('[telegram]', e.message)); }, 60000).unref();
